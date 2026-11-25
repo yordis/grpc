@@ -197,7 +197,7 @@ defmodule Conformance.Service do
 
   defp raise_error(error, extra_details) do
     raise GRPC.RPCError,
-      status: Conformance.Codes.to_grpc(error.code),
+      status: Connectrpc.Conformance.V1.Code.value(error.code),
       message: error.message || "",
       details: error.details ++ extra_details
   end

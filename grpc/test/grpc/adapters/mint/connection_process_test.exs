@@ -1018,24 +1018,30 @@ defmodule GRPC.Client.Adapters.Mint.ConnectionProcessTest do
 
     test "reports the HTTP status to the stream response process",
          %{stream_response_pid: response_pid, state: state} do
-      # A proxy answering with a plain HTTP error: a HEADERS frame whose only
-      # header is `:status` (static table index 8) with the value "502".
-      stream_id = state.conn.next_stream_id - 2
-      headers_frame = <<5::24, 0x01, 0x04, stream_id::32, 0x08, 0x03, "502">>
-      message = {:tcp, state.conn.socket, headers_frame}
-
-      assert {:noreply, new_state} = ConnectionProcess.handle_info(message, state)
-
-      # the connection is untouched, only this request failed
-      assert Mint.HTTP.open?(new_state.conn)
-
-      # the caller-facing stream response process got the status as an error
+      assert {:noreply, _state} = receive_bad_gateway(state)
       response_state = :sys.get_state(response_pid)
 
       assert [
                {:error, %GRPC.RPCError{status: 14, message: "status got is 502 instead of 200"}}
-               | _headers
              ] = :queue.to_list(response_state.responses)
+    end
+
+    test "cancels the failed stream before the body arrives and keeps the connection open",
+         %{stream_response_pid: response_pid, state: state} do
+      assert Mint.HTTP.open_request_count(state.conn) == 1
+      assert {:noreply, new_state} = receive_bad_gateway(state)
+
+      assert Mint.HTTP.open_request_count(new_state.conn) == 0
+      assert new_state.requests == %{}
+      assert :sys.get_state(response_pid).done
+      assert Mint.HTTP.open?(new_state.conn)
+    end
+
+    defp receive_bad_gateway(state) do
+      # Send :status 502 without END_STREAM so the request stays open unless cancelled.
+      stream_id = state.conn.next_stream_id - 2
+      headers_frame = <<5::24, 0x01, 0x04, stream_id::32, 0x08, 0x03, "502">>
+      ConnectionProcess.handle_info({:tcp, state.conn.socket, headers_frame}, state)
     end
   end
 

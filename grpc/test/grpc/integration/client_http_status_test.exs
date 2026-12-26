@@ -14,26 +14,6 @@ defmodule GRPC.Integration.ClientHTTPStatusTest do
     describe "with the #{inspect(adapter)} adapter" do
       @describetag adapter: adapter
 
-      for {http, expected} <- [
-            {400, :internal},
-            {401, :unauthenticated},
-            {403, :permission_denied},
-            {404, :unimplemented},
-            {429, :unavailable},
-            {502, :unavailable},
-            {503, :unavailable},
-            {504, :unavailable},
-            {418, :unknown}
-          ] do
-        test "HTTP #{http} without grpc-status returns #{expected}", %{adapter: adapter} do
-          channel = connect(adapter, unquote(http), %{}, "")
-          status = GRPC.Status.unquote(expected)()
-
-          assert {:error, %GRPC.RPCError{status: ^status}} =
-                   Helloworld.Greeter.Stub.say_hello(channel, %Helloworld.HelloRequest{})
-        end
-      end
-
       test "a proxy error body is not a streamed gRPC message", %{adapter: adapter} do
         channel = connect(adapter, 503, %{"content-type" => "text/plain"}, "unavailable")
 

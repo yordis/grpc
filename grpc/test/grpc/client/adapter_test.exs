@@ -11,6 +11,22 @@ defmodule GRPC.Client.AdapterTest do
   @headers [{"authorization", "Bearer secret-token"}, {"te", "trailers"}]
   @body "secret-body"
 
+  describe "decode_reply/3" do
+    test "returns the decoded reply" do
+      point = %Routeguide.Point{latitude: 1, longitude: 2}
+      message = Routeguide.Point.encode(point)
+
+      assert {:ok, ^point} = Adapter.decode_reply(GRPC.Codec.Proto, message, Routeguide.Point)
+    end
+
+    test "returns an internal RPC error for a truncated protobuf reply" do
+      assert {:error, %GRPC.RPCError{status: status, message: "Failed to decode response"}} =
+               Adapter.decode_reply(GRPC.Codec.Proto, <<8, 128>>, Routeguide.Point)
+
+      assert status == GRPC.Status.internal()
+    end
+  end
+
   describe "connection process calls that exit" do
     test "Gun request: headers and body are redacted, the shape and path are kept" do
       pid = dead_pid()

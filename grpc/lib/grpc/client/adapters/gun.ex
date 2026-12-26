@@ -692,7 +692,7 @@ if Code.ensure_loaded?(:gun) do
           {{:ok, trailers}, new_stream}
 
         {{_, message}, rest} ->
-          case GRPC.Client.ReplyDecoder.decode(codec, message, res_mod) do
+          case Adapter.decode_reply(codec, message, res_mod) do
             {:ok, reply} ->
               new_stream = Map.put(stream, :buffer, rest)
               {{:ok, reply}, new_stream}
@@ -796,7 +796,7 @@ if Code.ensure_loaded?(:gun) do
            body <- get_body(codec, body),
            :ok <- GRPC.Client.MessageLimit.check_prefix(body),
            {:ok, msg, remaining} <- GRPC.Message.from_data(%{compressor: compressor}, body),
-           {:ok, reply} <- GRPC.Client.ReplyDecoder.decode(codec, msg, res_mod) do
+           {:ok, reply} <- Adapter.decode_reply(codec, msg, res_mod) do
         {:ok, reply, check_for_trailers(remaining, compressor)}
       end
     end

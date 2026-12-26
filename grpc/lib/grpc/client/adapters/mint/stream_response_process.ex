@@ -23,6 +23,8 @@ defmodule GRPC.Client.Adapters.Mint.StreamResponseProcess do
 
   use GenServer
 
+  alias GRPC.Client.Adapter
+
   def start_link(stream, send_headers_or_trailers?) do
     GenServer.start_link(__MODULE__, {stream, send_headers_or_trailers?})
   end
@@ -295,15 +297,19 @@ defmodule GRPC.Client.Adapters.Mint.StreamResponseProcess do
         {:error, error, responses_queue}
 
       {{_, message}, rest} ->
-        response = codec.decode(message, res_mod)
+        case Adapter.decode_reply(codec, message, res_mod) do
+          {:ok, response} ->
+            drain_buffer(
+              rest,
+              compressor,
+              codec,
+              res_mod,
+              :queue.in({:ok, response}, responses_queue)
+            )
 
-        drain_buffer(
-          rest,
-          compressor,
-          codec,
-          res_mod,
-          :queue.in({:ok, response}, responses_queue)
-        )
+          {:error, error} ->
+            {:error, error, responses_queue}
+        end
 
       _ ->
         {buffer, responses_queue}

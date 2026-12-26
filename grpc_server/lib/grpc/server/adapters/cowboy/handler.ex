@@ -1103,9 +1103,11 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
     abort_rpc(state, reason)
 
     req =
-      if state.custom_resp_headers? and state.access_mode != :http_transcoding,
-        do: check_sent_resp(req, status),
-        else: req
+      if state.custom_resp_headers? and state.access_mode != :http_transcoding do
+        check_sent_resp(req, status),
+      else
+        req
+      end
 
     send_error_trailers(req, status, trailers, state)
   end

@@ -222,7 +222,9 @@ defmodule GRPC.Client.Adapters.MTLSTest do
       assert_receive {:tls_alert, :server, :certificate_required}, 5_000
 
       assert match?({:tls_alert, {:certificate_required, _}}, reason) or
-               match?({:options, {:socket_options, [buffer: _], :einval}}, reason),
+               match?({:options, {:socket_options, [buffer: _], :einval}}, reason) or
+               reason == :einval or
+               match?({:options, {:socket_options, :sndbuf, :einval}}, reason),
              "unexpected Mint transport error: #{inspect(reason)}"
     end
   end

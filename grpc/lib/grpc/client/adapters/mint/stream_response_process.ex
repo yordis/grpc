@@ -323,7 +323,12 @@ defmodule GRPC.Client.Adapters.Mint.StreamResponseProcess do
       GRPC.Message.get_message(buffer, compressor)
     end
   rescue
-    error in GRPC.RPCError -> {:error, error}
+    error in GRPC.RPCError ->
+      {:error, error}
+
+    _ ->
+      {:error,
+       GRPC.RPCError.exception(GRPC.Status.internal(), "Message could not be decompressed.")}
   end
 
   defp consume_headers(type, headers, state) do

@@ -641,8 +641,11 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
     stream_grpcweb_trailers(req, all_trailers, state)
     :cowboy_req.stream_trailers(all_trailers, req)
 
-    {:ok, req, state}
+    if state[:handling_timer], do: Process.cancel_timer(state.handling_timer)
+    {:ok, req, Map.put(state, :reply_done?, true)}
   end
+
+  def info({:handling_timeout, _}, req, %{reply_done?: true} = state), do: {:ok, req, state}
 
   def info({:handling_timeout, _}, req, state) do
     error = %RPCError{status: GRPC.Status.deadline_exceeded(), message: "Deadline expired"}

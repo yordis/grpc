@@ -225,6 +225,11 @@ if Code.ensure_loaded?(Mint.HTTP) do
       end
     end
 
+    def handle_call({:stream_body, request_ref, _body}, _from, state)
+        when not State.has_request_ref(state, request_ref) do
+      {:reply, :ok, state}
+    end
+
     def handle_call({:stream_body, request_ref, body}, from, state) do
       queue = :queue.in({request_ref, body, from}, state.request_stream_queue)
 

@@ -328,7 +328,13 @@ defmodule GRPC.Client.Adapters.Mint.StreamResponseProcess do
 
       status ->
         response = get_headers_response(headers, type, String.to_integer(status))
-        status_state = if match?({:headers, _}, response), do: :initial_ok, else: :received
+
+        status_state =
+          case response do
+            {:headers, _} -> :initial_ok
+            _ -> :received
+          end
+
         {response, Map.put(state, :grpc_status, status_state)}
     end
   end

@@ -503,7 +503,8 @@ if Code.ensure_loaded?(Mint.HTTP) do
       response =
         try do
           ConnectionProcess.request(pid, "POST", path, headers, body,
-            stream_response_pid: stream_response_pid
+            stream_response_pid: stream_response_pid,
+            codec: stream.codec
           )
         catch
           :exit, reason ->

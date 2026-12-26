@@ -164,7 +164,12 @@ if Code.ensure_loaded?(Mint.HTTP) do
           new_state =
             state
             |> State.update_conn(conn)
-            |> State.put_empty_ref_state(request_ref, stream_response_pid, monitor_ref)
+            |> State.put_empty_ref_state(
+              request_ref,
+              stream_response_pid,
+              monitor_ref,
+              opts[:codec]
+            )
 
           emit_streams(new_state)
           {:reply, {:ok, %{request_ref: request_ref}}, new_state}
@@ -190,7 +195,12 @@ if Code.ensure_loaded?(Mint.HTTP) do
             state
             |> State.update_conn(conn)
             |> State.update_request_stream_queue(queue)
-            |> State.put_empty_ref_state(request_ref, stream_response_pid, monitor_ref)
+            |> State.put_empty_ref_state(
+              request_ref,
+              stream_response_pid,
+              monitor_ref,
+              opts[:codec]
+            )
 
           emit_streams(new_state)
 
@@ -414,7 +424,7 @@ if Code.ensure_loaded?(Mint.HTTP) do
       if State.empty_headers?(state, request_ref) do
         status = state.requests[request_ref].response.status
 
-        case GRPC.Client.HTTPStatus.check(status, headers) do
+        case GRPC.Client.HTTPStatus.check(status, headers, state.requests[request_ref].codec) do
           :ok ->
             new_state = State.update_response_headers(state, request_ref, headers)
             consume_or_cancel_stream(new_state, request_ref, :headers, headers)

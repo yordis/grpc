@@ -6,11 +6,10 @@ defmodule GRPC.Integration.ClientContentTypeTest do
   @unknown GRPC.Status.unknown()
 
   defmodule ReplyHandler do
-    def init(req, content_type) do
+    def init(req, {content_type, body}) do
       {:ok, _, req} = :cowboy_req.read_body(req)
       req = :cowboy_req.stream_reply(200, %{"content-type" => content_type}, req)
-      reply = Protobuf.encode(%Helloworld.HelloReply{message: "reply"})
-      :ok = :cowboy_req.stream_body(<<0, byte_size(reply)::32, reply::binary>>, :nofin, req)
+      :ok = :cowboy_req.stream_body(body, :nofin, req)
       :ok = :cowboy_req.stream_trailers(%{"grpc-status" => "0"}, req)
       {:ok, req, nil}
     end
@@ -34,15 +33,52 @@ defmodule GRPC.Integration.ClientContentTypeTest do
                  timeout: 1_000
                )
     end
+
+    test "#{inspect(adapter)} accepts a JSON reply with a gRPC JSON Content-Type" do
+      channel = connect(unquote(adapter), "application/grpc+json", GRPC.Codec.JSON)
+
+      assert {:ok, %{"message" => "reply"}} =
+               Helloworld.Greeter.Stub.say_hello(channel, %Helloworld.HelloRequest{},
+                 timeout: 1_000
+               )
+    end
+
+    test "#{inspect(adapter)} accepts a legacy JSON reply with the JSON codec" do
+      channel = connect(unquote(adapter), "application/json", GRPC.Codec.JSON)
+
+      assert {:ok, %{"message" => "reply"}} =
+               Helloworld.Greeter.Stub.say_hello(channel, %Helloworld.HelloRequest{},
+                 timeout: 1_000
+               )
+    end
   end
 
-  defp connect(adapter, content_type) do
+  test "Gun accepts a WebText reply with the WebText codec" do
+    channel = connect(Gun, "application/grpc-web-text", GRPC.Codec.WebText)
+
+    assert {:ok, %Helloworld.HelloReply{message: "reply"}} =
+             Helloworld.Greeter.Stub.say_hello(channel, %Helloworld.HelloRequest{},
+               timeout: 1_000
+             )
+  end
+
+  defp connect(adapter, content_type, codec \\ GRPC.Codec.Proto) do
     ref = {__MODULE__, make_ref()}
-    dispatch = :cowboy_router.compile([{:_, [{:_, ReplyHandler, content_type}]}])
+    reply = codec.encode(%Helloworld.HelloReply{message: "reply"}) |> IO.iodata_to_binary()
+    frame = <<0, byte_size(reply)::32, reply::binary>>
+
+    body =
+      if function_exported?(codec, :pack_for_channel, 1),
+        do: codec.pack_for_channel(frame),
+        else: frame
+
+    dispatch = :cowboy_router.compile([{:_, [{:_, ReplyHandler, {content_type, body}}]}])
     {:ok, _} = :cowboy.start_clear(ref, [port: 0], %{env: %{dispatch: dispatch}})
     on_exit(fn -> :cowboy.stop_listener(ref) end)
 
-    {:ok, channel} = GRPC.Stub.connect("localhost:#{:ranch.get_port(ref)}", adapter: adapter)
+    {:ok, channel} =
+      GRPC.Stub.connect("localhost:#{:ranch.get_port(ref)}", adapter: adapter, codec: codec)
+
     on_exit(fn -> GRPC.Stub.disconnect(channel) end)
     channel
   end

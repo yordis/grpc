@@ -332,7 +332,7 @@ if Code.ensure_loaded?(:gun) do
       %{payload: payload} = stream
       deadline = receive_deadline(payload, opts)
 
-      case recv_headers(payload, deadline) do
+      case recv_headers(payload, deadline, stream.codec) do
         {:ok, headers, :fin} ->
           handle_fin_response(headers, opts)
 
@@ -348,7 +348,7 @@ if Code.ensure_loaded?(:gun) do
       %{payload: payload} = stream
       deadline = receive_deadline(payload, opts)
 
-      case recv_headers(payload, deadline) do
+      case recv_headers(payload, deadline, stream.codec) do
         {:ok, headers, :fin} ->
           handle_fin_response(headers, opts)
 
@@ -399,8 +399,8 @@ if Code.ensure_loaded?(:gun) do
       end
     end
 
-    defp recv_headers(%{response_pid: response_pid}, deadline) do
-      case await(response_pid, deadline) do
+    defp recv_headers(%{response_pid: response_pid}, deadline, codec) do
+      case await(response_pid, deadline, codec) do
         {:response, headers, fin} ->
           {:ok, headers, fin}
 
@@ -436,10 +436,10 @@ if Code.ensure_loaded?(:gun) do
       end
     end
 
-    defp await(response_pid, deadline) do
+    defp await(response_pid, deadline, codec \\ nil) do
       case GRPC.Client.Adapters.Gun.StreamResponseProcess.await(response_pid, deadline) do
         {:response, fin, status, headers} ->
-          with :ok <- GRPC.Client.HTTPStatus.check(status, headers) do
+          with :ok <- GRPC.Client.HTTPStatus.check(status, headers, codec) do
             {:response, GRPC.Transport.HTTP2.decode_headers(headers), fin}
           end
 

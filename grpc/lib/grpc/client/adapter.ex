@@ -61,6 +61,14 @@ defmodule GRPC.Client.Adapter do
 
   @optional_callbacks validate_opts: 1, validate_opts: 2, supported_protocols: 0
 
+  @doc false
+  @spec decode_reply(module(), binary(), module()) :: {:ok, term()} | {:error, %GRPC.RPCError{}}
+  def decode_reply(codec, message, response_module) do
+    {:ok, codec.decode(message, response_module)}
+  rescue
+    _ -> {:error, GRPC.RPCError.exception(GRPC.Status.internal(), "Failed to decode response")}
+  end
+
   # Calls an adapter's connection process without leaking the request in the exit.
   #
   # When `GenServer.call/3` exits (the connection process is busy past the call

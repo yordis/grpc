@@ -546,10 +546,12 @@ if Code.ensure_loaded?(Mint.HTTP) do
     defp reset_on_halt(stream, grpc_stream, pid, :server_stream) do
       Stream.transform(
         stream,
-        fn -> :ok end,
-        fn item, acc -> {[item], acc} end,
-        fn acc -> {[], acc} end,
-        fn _acc -> if Process.alive?(pid), do: give_up_on_request(grpc_stream, pid) end
+        fn -> false end,
+        fn item, completed? -> {[item], completed?} end,
+        fn _completed? -> {[], true} end,
+        fn completed? ->
+          unless completed?, do: give_up_on_request(grpc_stream, pid)
+        end
       )
     end
 

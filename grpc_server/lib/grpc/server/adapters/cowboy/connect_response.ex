@@ -96,6 +96,18 @@ defmodule GRPC.Server.Adapters.Cowboy.ConnectResponse do
     end
   end
 
+  def reply_stream_error(req, %RPCError{} = error) do
+    body = IO.iodata_to_binary(Connect.end_stream_body(error, %{}))
+    envelope = <<@end_stream_flag, byte_size(body)::32, body::binary>>
+
+    :cowboy_req.reply(
+      200,
+      %{"content-type" => :cowboy_req.header("content-type", req)},
+      envelope,
+      req
+    )
+  end
+
   @doc """
   Replies with an error before the call starts.
   """

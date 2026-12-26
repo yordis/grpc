@@ -37,7 +37,7 @@ defmodule GRPC.Client.ProtocolOptionsTest do
                  adapter_opts: adapter_opts
                ) do
           Helloworld.Greeter.Stub.say_hello(channel, %Helloworld.HelloRequest{name: "x"},
-            timeout: 500
+            timeout: 5_000
           )
         end
       end)

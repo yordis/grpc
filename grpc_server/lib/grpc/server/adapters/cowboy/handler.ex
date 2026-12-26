@@ -25,6 +25,7 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
   @default_max_body_size 4 * 1024 * 1024
   # Cowboy's own default for how much `read_body` collects before it returns.
   @default_read_length 8_000_000
+  @max_receive_timeout 4_294_967_295
 
   @doc """
   This function is meant to be called whenever a new request arrives to an existing connection.
@@ -42,6 +43,7 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
     with {:ok, access_mode, sub_type, content_type} <-
            find_content_type_subtype(req, server, opts),
          {:ok, codec} <- find_codec(sub_type, content_type, server),
+         :ok <- validate_connect_timeout(access_mode, :cowboy_req.headers(req)),
          :ok <- check_connect_get(req, server, route, access_mode),
          :ok <- check_connect_shape(req, server, route, access_mode, opts),
          {:ok, compressor} <- find_compressor(req, server, access_mode) do
@@ -109,12 +111,22 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
       }
     else
       {:error, {:connect, status, headers, error}} ->
-        # Only a Connect client reads a JSON error body; a gRPC client takes the status alone.
         req =
-          if status == 415 and :cowboy_req.header("connect-protocol-version", req) == :undefined do
+          if status == 415 and
+               (String.starts_with?(error.message, "unsupported content-type") or
+                  :cowboy_req.header("connect-protocol-version", req) == :undefined) do
             :cowboy_req.reply(415, headers, req)
           else
             ConnectResponse.reply_error(req, status, headers, error)
+          end
+
+        {:ok, req, state}
+
+      {:error, {:connect_timeout, error}} ->
+        req =
+          case GRPC.Server.Connect.parse_content_type(:cowboy_req.header("content-type", req)) do
+            {:stream, _codec} -> ConnectResponse.reply_stream_error(req, error)
+            _ -> ConnectResponse.reply_error(req, 400, %{}, error)
           end
 
         {:ok, req, state}
@@ -136,6 +148,23 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
       _ -> %{"content-type" => "application/grpc"}
     end
   end
+
+  defp validate_connect_timeout(:connectrpc, headers) do
+    case Map.fetch(headers, "connect-timeout-ms") do
+      :error ->
+        :ok
+
+      {:ok, timeout} ->
+        if is_binary(timeout) and timeout =~ ~r/\A[0-9]{1,10}\z/ do
+          :ok
+        else
+          {:error,
+           {:connect_timeout, RPCError.exception(:invalid_argument, "invalid connect-timeout-ms")}}
+        end
+    end
+  end
+
+  defp validate_connect_timeout(_access_mode, _headers), do: :ok
 
   # A gRPC-Web response echoes a grpc-web content-type, never application/grpc.
   defp request_timeout_ms(:connectrpc, headers) do
@@ -624,6 +653,8 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
   # while its send buffer is full. A `:reply` alias is off once the ack arrives. On a timeout
   # or a `:DOWN`, turn it off, then drop an ack that came before that.
   defp await_stream_body_ack(reply_alias, monitor, timeout) do
+    wait = if is_integer(timeout), do: min(timeout, @max_receive_timeout), else: timeout
+
     receive do
       [^reply_alias | :stream_body_ack] ->
         Process.demonitor(monitor, [:flush])
@@ -633,13 +664,17 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
         drop_stream_body_ack(reply_alias)
         exit(:shutdown)
     after
-      timeout ->
-        Process.demonitor(monitor, [:flush])
-        drop_stream_body_ack(reply_alias)
+      wait ->
+        if is_integer(timeout) and timeout > wait do
+          await_stream_body_ack(reply_alias, monitor, timeout - wait)
+        else
+          Process.demonitor(monitor, [:flush])
+          drop_stream_body_ack(reply_alias)
 
-        raise RPCError,
-          status: :deadline_exceeded,
-          message: "Timed out waiting for the client to read a reply"
+          raise RPCError,
+            status: :deadline_exceeded,
+            message: "Timed out waiting for the client to read a reply"
+        end
     end
   end
 
@@ -815,7 +850,8 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
     accepted_encodings =
       case :cowboy_req.header("grpc-accept-encoding", req) do
         s when is_binary(s) ->
-          String.split(s, ",")
+          # grpc-core clients put a space after each comma.
+          s |> String.split(",") |> Enum.map(&String.trim/1)
 
         _ ->
           []
@@ -1391,7 +1427,7 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
       timer ->
         case Process.read_timer(timer) do
           ms when is_integer(ms) ->
-            Map.put(opts, :timeout, ms)
+            Map.put(opts, :timeout, min(ms, @max_receive_timeout))
 
           _ ->
             Map.put(opts, :timeout, 0)

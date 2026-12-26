@@ -1,5 +1,6 @@
 # Scope: the server on all three protocols (Connect, gRPC, gRPC-Web) over HTTP/1.1 and HTTP/2,
-# every feature on. Measured with no known-failing list:
+# every supported feature on. WebSocket streaming is unsupported and excluded.
+# Measured with no known-failing list:
 #   conformance/run.sh config/full.yaml
 features:
   versions: [HTTP_VERSION_1, HTTP_VERSION_2]

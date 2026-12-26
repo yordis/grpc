@@ -1,2 +1,5 @@
 # Known failures of the client conformance run (config/client.yaml, gun adapter).
-# Empty: every case passes. There is no flaky list: an intermittent failure is a bug.
+# Upstream GHSA-56gh-prj9-g47c rejects a second unary/client-stream reply frame as
+# INTERNAL immediately; connectconformance v1.0.9 expects UNIMPLEMENTED even though
+# the server sends grpc-status: 0. Preserve the upstream bounded-read behavior.
+gRPC Unexpected Responses/**/multiple-responses

@@ -1065,27 +1065,25 @@ defmodule GRPC.Stub do
 
   ## Options
 
-    * `:timeout` - request timeout
+    * `:timeout` - how long to wait, in milliseconds. The default is 10 seconds for a
+      unary call and `:infinity` for a streaming one
     * `:deadline` - when the request is timeout, will override timeout
     * `:return_headers` - when true, headers will be returned.
 
   ## Stream behavior
-  We build the Stream struct using `Stream.unfold/2`.
 
-  The unfold function is built in such a way that  - for both adapters - the accumulator is a map used to find the
-  `connection_stream`process and the `next_fun` argument is a function that reads directly from the `connection_stream`
-  that is producing data.
-  Every time we execute `next_fun` we read a chunk of data. This means that `next_fun` will have the side effect of updating the state of the `connection_stream` process, removing the chunk of data that's being read from the underlying `GenServer`'s state.
+  Read a server stream in one pass. With the Gun adapter, stopping before the end,
+  as `Enum.take/2` does, cancels the call.
 
+  A bidirectional stream stays open when you stop early, so you can read one reply,
+  send the next request and read again:
 
-  ## Examples
+      iex> Enum.at(ex_stream, 0)
+      {:ok, first_reply}
+      iex> Enum.at(ex_stream, 0)
+      {:ok, second_reply}
 
-      iex> ex_stream |> Stream.take(1) |> Enum.to_list()
-      [1]
-      iex> ex_stream |> Enum.to_list()
-      [2, 3]
-      iex> ex_stream |> Enum.to_list()
-      []
+  A bidirectional stream you give up on is not released. Call `cancel/1` for it.
   """
   def recv(stream, opts \\ [])
 
@@ -1097,7 +1095,18 @@ defmodule GRPC.Stub do
   def recv(%{__interface__: interface} = stream, opts) do
     opts =
       if is_list(opts) do
-        parse_recv_opts(Keyword.put_new(opts, :timeout, @default_timeout))
+        default_timeout =
+          if Map.get(stream, :grpc_type) in [
+               :client_stream,
+               :server_stream,
+               :bidirectional_stream
+             ] do
+            :infinity
+          else
+            @default_timeout
+          end
+
+        parse_recv_opts(Keyword.put_new(opts, :timeout, default_timeout))
       else
         opts
       end

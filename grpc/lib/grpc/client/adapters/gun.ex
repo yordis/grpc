@@ -835,11 +835,14 @@ if Code.ensure_loaded?(:gun) do
     def retry_fun(retries, _opts) do
       curr = @max_retries - retries + 1
 
+      # Gun starts over at the first attempt after each drop. A short first delay
+      # redials soon after a GOAWAY, while calls fail with UNAVAILABLE, and still
+      # spaces out the redials of a connection that drops as soon as it is up.
       timeout =
-        if curr < 11 do
-          :math.pow(1.6, curr - 1) * 1000
-        else
-          120_000
+        cond do
+          curr == 1 -> 100
+          curr < 11 -> :math.pow(1.6, curr - 1) * 1000
+          true -> 120_000
         end
 
       jitter =
@@ -854,17 +857,18 @@ if Code.ensure_loaded?(:gun) do
     end
 
     defp recv_body(stream, stream_payload, deadline) do
-      recv_body(stream, stream_payload, [], 0, deadline)
+      recv_body(stream, stream_payload, [], 0, GRPC.Client.UnaryBody.new(), deadline)
     end
 
-    defp recv_body(stream, stream_payload, acc, size, deadline) do
+    defp recv_body(stream, stream_payload, acc, size, frames, deadline) do
       case recv_data_or_trailers(stream_payload, deadline) do
         {:data, data} ->
           acc = [acc, data]
           new_size = size + byte_size(data)
 
-          with :ok <- check_body_prefix(stream, acc, size, new_size) do
-            recv_body(stream, stream_payload, acc, new_size, deadline)
+          with :ok <- check_body_prefix(stream, acc, size, new_size),
+               {:ok, frames} <- check_single_message(stream, frames, data, new_size) do
+            recv_body(stream, stream_payload, acc, new_size, frames, deadline)
           end
 
         # The last frame carried END_STREAM, so there are no trailers and no grpc-status.
@@ -905,6 +909,25 @@ if Code.ensure_loaded?(:gun) do
 
     defp check_body_prefix(_stream, _acc, _size, _new_size), do: :ok
 
+    defp check_single_message(%{codec: codec} = stream, frames, data, size) do
+      result =
+        cond do
+          not function_exported?(codec, :unpack_from_channel, 1) ->
+            GRPC.Client.UnaryBody.scan(frames, data)
+
+          size <= GRPC.Client.UnaryBody.max_packed_size() ->
+            {:ok, frames}
+
+          true ->
+            {:error, GRPC.Client.UnaryBody.error()}
+        end
+
+      with {:error, _} <- result do
+        cancel(stream)
+        result
+      end
+    end
+
     defp response_stream(
            :nofin,
            %{
@@ -932,8 +955,27 @@ if Code.ensure_loaded?(:gun) do
         ended: false
       }
 
-      Stream.unfold(state, fn s -> read_stream(s) end)
+      Stream.resource(
+        fn -> state end,
+        fn state ->
+          case read_stream(state) do
+            # `state` is from before the read that found the end of the stream. Without
+            # `fin`, `release_stream/1` would cancel a stream that has finished.
+            nil -> {:halt, %{state | fin: true}}
+            {item, next_state} -> {[item], next_state}
+          end
+        end,
+        &release_stream/1
+      )
     end
+
+    # A server stream the caller stops reading early is reset, or its response process
+    # keeps the rest of the reply queued until the connection closes. A bidirectional
+    # stream is left open, because replies are read one at a time between requests.
+    defp release_stream(%{fin: false, stream: %{grpc_type: :server_stream} = stream}),
+      do: cancel(stream)
+
+    defp release_stream(_state), do: :ok
 
     defp read_stream(%{buffer: <<>>, fin: true, fin_resp: nil}), do: nil
 

@@ -48,7 +48,13 @@ defmodule GRPC.Client.Connect.Response do
 
   def consume(%{headers: nil} = response, {:headers, headers}) do
     response = %{response | headers: headers}
-    {response, [{:headers, response_headers(response, headers)}], :ok}
+
+    if unsupported_json_charset?(header_value(headers, "content-type")) do
+      error = GRPC.RPCError.exception(:internal, "Unsupported JSON response charset")
+      {%{response | ended: true}, [{:error, error}], :cancel}
+    else
+      {response, [{:headers, response_headers(response, headers)}], :ok}
+    end
   end
 
   def consume(response, {:headers, _trailers}), do: {response, [], :ok}
@@ -86,8 +92,6 @@ defmodule GRPC.Client.Connect.Response do
     {response, items, :ok}
   end
 
-  def consume(%{kind: :stream, ended: true} = response, :done), do: {response, [], :ok}
-
   def consume(%{kind: :stream} = response, :done) do
     message =
       if response.body == <<>>,
@@ -110,6 +114,24 @@ defmodule GRPC.Client.Connect.Response do
       {:error, error} -> {response, [trailers, {:error, error}], :ok}
     end
   end
+
+  defp unsupported_json_charset?(content_type) when is_binary(content_type) do
+    [media_type | parameters] = String.split(content_type, ";")
+
+    String.downcase(String.trim(media_type)) in ["application/json", "application/connect+json"] and
+      Enum.any?(parameters, fn parameter ->
+        case String.split(parameter, "=", parts: 2) do
+          [name, value] ->
+            String.downcase(String.trim(name)) == "charset" and
+              value |> String.trim() |> String.trim(~s(")) |> String.downcase() != "utf-8"
+
+          [name] ->
+            String.downcase(String.trim(name)) == "charset"
+        end
+      end)
+  end
+
+  defp unsupported_json_charset?(_content_type), do: false
 
   # A reply that is not `application/<something>` is not from a Connect server. A codec
   # that is not the expected one fails to decode further down.

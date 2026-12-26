@@ -6,7 +6,9 @@ defmodule Conformance.RunScriptTest do
   @run Path.expand("../../run.sh", __DIR__)
 
   @tag :tmp_dir
-  test "run.sh keeps the bytes a client exchanged with the runner when capture is on", %{tmp_dir: tmp} do
+  test "run.sh keeps the bytes a client exchanged with the runner when capture is on", %{
+    tmp_dir: tmp
+  } do
     runner = Path.join(tmp, "runner")
     capture = Path.join(tmp, "capture")
 
@@ -58,6 +60,24 @@ defmodule Conformance.RunScriptTest do
     assert build != ""
     refute build == shared
     refute File.exists?(build), "the copy is removed when the run ends"
+  end
+
+  @tag :tmp_dir
+  test "run.sh resolves config paths from the repository root", %{tmp_dir: tmp} do
+    runner = Path.join(tmp, "runner")
+
+    File.write!(runner, """
+    #!/bin/sh
+    [ "$1" = "--conf" ] && [ -f "$2" ]
+    """)
+
+    File.chmod!(runner, 0o755)
+
+    assert {_, 0} =
+             System.cmd(@run, [runner, "config/full.yaml"],
+               cd: Path.expand("../../..", __DIR__),
+               stderr_to_stdout: true
+             )
   end
 
   test "bin/launch runs from the build it is given" do

@@ -63,21 +63,37 @@ defmodule GRPC.Server.Connect do
 
   Gives `{:unary, codec_name}` for `application/proto` and `application/json`,
   `{:stream, codec_name}` for `application/connect+proto` and `application/connect+json`,
-  and `:error` for anything else. Parameters such as `charset` are ignored.
+  and `:error` for anything else. A JSON `charset` parameter must name UTF-8.
   """
   def parse_content_type(content_type) when is_binary(content_type) do
-    case content_type |> media_type() |> String.downcase() do
-      "application/proto" -> {:unary, "proto"}
-      "application/json" -> {:unary, "json"}
-      "application/connect+" <> codec when codec in ["proto", "json"] -> {:stream, codec}
-      _ -> :error
-    end
+    [media_type | parameters] = String.split(content_type, ";")
+
+    result =
+      case media_type |> String.trim() |> String.downcase() do
+        "application/proto" -> {:unary, "proto"}
+        "application/json" -> {:unary, "json"}
+        "application/connect+" <> codec when codec in ["proto", "json"] -> {:stream, codec}
+        _ -> :error
+      end
+
+    if match?({_, "json"}, result) and not valid_json_charset?(parameters),
+      do: :error,
+      else: result
   end
 
   def parse_content_type(_content_type), do: :error
 
-  defp media_type(content_type) do
-    content_type |> String.split(";", parts: 2) |> hd() |> String.trim()
+  defp valid_json_charset?(parameters) do
+    Enum.all?(parameters, fn parameter ->
+      case String.split(parameter, "=", parts: 2) do
+        [name, value] ->
+          String.downcase(String.trim(name)) != "charset" or
+            value |> String.trim() |> String.trim(~s(")) |> String.downcase() == "utf-8"
+
+        [name] ->
+          String.downcase(String.trim(name)) != "charset"
+      end
+    end)
   end
 
   @doc """

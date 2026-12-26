@@ -502,13 +502,21 @@ defmodule GRPC.Server do
   defp decompress!(%{compressor: nil}, 1, _message),
     do: raise_internal!("The compressed flag is set, but grpc-encoding names no compressor")
 
-  defp decompress!(%{compressor: compressor}, 1, message) do
+  defp decompress!(%{compressor: compressor} = stream, 1, message) do
     message = compressor.decompress(message)
     check_message_length!(message)
     message
   rescue
-    error in RPCError -> reraise error, __STACKTRACE__
-    error -> raise internal_error("Could not decompress the request message: ", error)
+    error in RPCError ->
+      reraise error, __STACKTRACE__
+
+    error ->
+      status = if stream.access_mode == :connectrpc, do: :invalid_argument, else: :internal
+
+      raise RPCError.exception(
+              status,
+              "Could not decompress the request message: #{Exception.message(error)}"
+            )
   end
 
   defp decompress!(_stream, flag, _message) when flag in [:trailers, 0x80],

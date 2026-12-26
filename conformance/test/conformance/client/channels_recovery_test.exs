@@ -37,7 +37,22 @@ defmodule Conformance.Client.ChannelsRecoveryTest do
       {:ok, _, ^port} = GRPC.Server.start_endpoint(Conformance.Endpoint, port)
 
       assert {:ok, ^channel} = Channels.checkout(channels, addr, opts)
-      assert {:ok, _} = Stub.unary(channel, %UnaryRequest{})
+      assert {:ok, _} = await_reconnected(channel, System.monotonic_time(:millisecond) + 2_000)
+    end
+  end
+
+  defp await_reconnected(channel, deadline) do
+    case Stub.unary(channel, %UnaryRequest{}) do
+      {:error, %GRPC.RPCError{status: 14}} = error ->
+        if System.monotonic_time(:millisecond) < deadline do
+          Process.sleep(20)
+          await_reconnected(channel, deadline)
+        else
+          error
+        end
+
+      result ->
+        result
     end
   end
 end

@@ -118,7 +118,7 @@ defmodule GRPC.Server.Http2WindowTest do
 
       true ->
         size = Enum.min([window, 16_384, byte_size(body)])
-        <<chunk::binary-size(size), rest::binary>> = body
+        <<chunk::binary-size(^size), rest::binary>> = body
         flags = if rest == "", do: 1, else: 0
         :ok = :gen_tcp.send(state.socket, frame(0, flags, stream, chunk))
 

@@ -23,6 +23,10 @@ esac
 config="${1:-}"
 [ -n "$config" ] || { echo "usage: $0 [connectconformance] <config.yaml> [args...]" >&2; exit 2; }
 shift
+case "$config" in
+  /*) ;;
+  *) [ -f "$config" ] || config="$here/$config" ;;
+esac
 [ -x "$runner" ] || { echo "runner not found: $runner (run conformance/bin/fetch-runner)" >&2; exit 2; }
 # Compile and copy the same build the launchers load.
 MIX_ENV="${CONFORMANCE_ENV:-dev}"

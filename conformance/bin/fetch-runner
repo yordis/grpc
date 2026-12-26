@@ -2,13 +2,13 @@
 # Downloads the pinned connectconformance release for this host into
 # conformance/.runner/ and verifies it against a sha256 pinned in this script, so a
 # compromised release host cannot supply both the tarball and its checksum.
-# Usage: conformance/bin/fetch-runner [version]   (default: CONNECTCONFORMANCE_VERSION or v1.0.7)
+# Usage: conformance/bin/fetch-runner [version]   (default: CONNECTCONFORMANCE_VERSION or v1.0.9)
 #
 # To bump the version: add entries for the new version to pinned_sha256 below, copying the
 # values from connectconformance_<version>_checksums.txt of the official release and
 # checking them against the downloaded tarballs. A version without a pinned entry fails.
 set -eu
-version="${1:-${CONNECTCONFORMANCE_VERSION:-v1.0.7}}"
+version="${1:-${CONNECTCONFORMANCE_VERSION:-v1.0.9}}"
 here="$(cd "$(dirname "$0")/.." && pwd)"
 dest="$here/.runner"
 os="$(uname -s)"
@@ -24,6 +24,10 @@ base="https://github.com/connectrpc/conformance/releases/download/$version"
 
 pinned_sha256() {
   case "$1" in
+    v1.0.9-Darwin-arm64) echo f11f2475f62ad00d78061d2c565031a5db6dc797af262a48fc265952a0a04814 ;;
+    v1.0.9-Darwin-x86_64) echo 1938f10930777ea537ca34f4ab847a86b32ec15e45ca6cfe1fd88ed10715f92c ;;
+    v1.0.9-Linux-aarch64) echo 7208bf22ae5e36d307aad8326d3a0b931d89f25af715a2e130592845f6ead7d1 ;;
+    v1.0.9-Linux-x86_64) echo c29bea3bacd3c3432253dd93a0dac42314b51bc16de4b402d7b5b962af8a487f ;;
     v1.0.7-Darwin-arm64) echo 6e3534f8a39ad91843913af80fa7f68fdc266a71560b00ad078a0637d380100b ;;
     v1.0.7-Darwin-x86_64) echo 969de3f343c67bebe37db2a1641c2ced15d44ddd358400de24cbb53e28d3a561 ;;
     v1.0.7-Linux-aarch64) echo c43e11cdca4cf7936a502fa25e1d7f27a6475b806d0ab5647668a5777b9d2121 ;;

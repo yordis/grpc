@@ -34,7 +34,6 @@
 
   * An HTTP/1.1 connection that sends no request is closed again, after 60 seconds. The adapter had set Cowboy's `request_timeout` to `:idle_timeout`, which defaults to `:infinity`, so idle sockets lived forever and could fill `:max_connections`. The `:request_timeout` adapter option (default `60000`) is independent of `:idle_timeout`. The default is above Cowboy's 5 seconds on purpose, so a client that reuses a kept-alive connection does not hit a close. Upgrade: set `adapter_opts: [request_timeout: ...]` to change it, or `:infinity` to restore the previous behavior.
 
-  * Breaking: the 4 MiB default of `:max_body_size` now applies. `GRPC.Server.start_endpoint/3` passed `nil` as the default, and the Cowboy handler compared a number to `nil`, which is never over, so a server started without the option had no limit. The handler now treats an absent or `nil` option as 4 MiB, and `:infinity` removes the limit. Upgrade: a server that relied on the missing limit to accept a request over 4 MiB must set `:max_body_size`, to a larger number of bytes or to `:infinity`.
 
   * The default `:max_body_size` (4 MiB) no longer cuts off a long-lived client-streaming or bidirectional call once its messages add up to 4 MiB. The default applies only to a call whose request is one body (unary and server streaming, over gRPC, gRPC-Web, Connect and transcoding). A request stream is bounded per message by `:max_message_length`. An explicit `:max_body_size` still caps the total of a request stream. Upgrade: if you set `:max_body_size` only to cap a stream's total, it still does; if you relied on the unreleased default to cap streams, set `:max_body_size` explicitly.
 
@@ -48,9 +47,22 @@
 
   * A connection no longer starves its window when streams end with data the server did not ask for.
 
+## v1.2.0 - 2026-12-26
+
+### Behavior Changes
+
+  * Elixir 1.17 or later is now required. The package declared `~> 1.15`, and CI tests 1.17 and later (#664).
+
+### Bug Fixes
+
+  * A server started with `GRPC.Server.start_endpoint/3` without `:max_body_size` had no request body limit. It now has the 4 MiB default, as does `max_body_size: nil` on any start path. (GHSA-rwr5-q6qh-94r4) A server that needs larger requests must set `:max_body_size`.
+
+
   * A server stream no longer hangs when two calls on one connection fill Cowboy's send buffers. If a stream waited for its stream buffer to drain and the connection buffer then filled, the second alarm made the stream forget it was waiting. When the buffers drained it got no ack, and the call never ended, however fast the client read (#652).
 
   * `GRPC.Server.Supervisor` crashed on unix sockets (`adapter_opts: [ip: {:local, path}]`). This is now fixed (#665).
+
+  * Gzip replies now work with Python, C++ and Ruby clients. They send `grpc-accept-encoding: identity, deflate, gzip`, with spaces, and the server did not find `gzip` in that list, so the call failed with `INTERNAL` (#671).
 
 ## v1.1.0 - 2026-11-13
 

@@ -3,14 +3,15 @@
 This directory runs the [connectrpc/conformance](https://github.com/connectrpc/conformance)
 suite against the Elixir gRPC library, as a server (`bin/server`) and as a client (`bin/client`).
 
-Every case passes. The known-failing lists in `config/` are empty (comments only) and there
-is no flaky mechanism: a case either passes or is a known failure, and an intermittent failure
-is a bug.
+All enabled server, Connect client, and gRPC-Web client cases pass. Four gRPC client cases
+per adapter are known failures: upstream rejects a second unary or client-stream reply frame
+with INTERNAL, while connectconformance v1.0.9 expects UNIMPLEMENTED. WebSocket streaming
+is not implemented or enabled. There is no flaky list: an intermittent failure is a bug.
 
 ## Setup
 
 ```sh
-conformance/bin/fetch-runner      # downloads the pinned runner (v1.0.7), verifies its checksum
+conformance/bin/fetch-runner      # downloads the pinned runner (v1.0.9), verifies its checksum
 ```
 
 The runner lands in `conformance/.runner/` (gitignored). The harness builds against the
@@ -23,27 +24,27 @@ cd conformance && mix deps.compile grpc_core grpc_server grpc --force
 
 ## Run everything
 
-Server mode, covering gRPC, gRPC-Web and Connect (3820 cases):
+Server mode, covering gRPC, gRPC-Web and Connect (4096 cases):
 
 ```sh
 conformance/run.sh config/full.yaml
 ```
 
-Client mode, gRPC over HTTP/2, with the Mint and the Gun adapter (1052 cases each):
+Client mode, gRPC over HTTP/2, with the Mint and the Gun adapter (1092 cases each):
 
 ```sh
 CLIENT_ADAPTER=mint conformance/run.sh config/client.yaml
 CLIENT_ADAPTER=gun  conformance/run.sh config/client.yaml
 ```
 
-Client mode, Connect protocol with the Mint and the Gun adapter (1764 cases each):
+Client mode, Connect protocol with the Mint and the Gun adapter (1872 cases each):
 
 ```sh
 CLIENT_ADAPTER=mint conformance/run.sh config/client.connect.yaml
 CLIENT_ADAPTER=gun  conformance/run.sh config/client.connect.yaml
 ```
 
-Client mode, gRPC-Web protocol with the Mint and the Gun adapter (2046 cases each):
+Client mode, gRPC-Web protocol with the Mint and the Gun adapter (2130 cases each):
 
 ```sh
 CLIENT_ADAPTER=mint conformance/run.sh config/client.grpcweb.yaml
@@ -54,7 +55,7 @@ Narrower server configs run a slice of `full.yaml`: `config/grpc.yaml` for gRPC 
 only, `config/connect.yaml` for Connect only.
 
 `run.sh` applies `config/<name>.known_failing.txt` (server) or
-`config/client.<adapter>.known_failing.txt` (client) when the file exists. The run exits 0
+`config/<name>.<adapter>.known_failing.txt` (client) when the file exists. The run exits 0
 only when every case outside the list passes and every case in the list still fails.
 
 To see the real state, run without a list:
@@ -99,21 +100,21 @@ as a full segment, so partial wildcards such as `Protocol:*` do not match.
 | `config/client.grpcweb.yaml` | client | the gRPC-Web protocol (`protocol: :grpc_web`) with the Mint or Gun adapter over HTTP/1.1 and HTTP/2, h2c, TLS and client certificates, proto and JSON, identity and gzip, every stream type, trailers, timeouts, cancellation, message receive limit |
 
 Left off on purpose: HTTP/1.1 and gRPC-Web in `client.yaml` (the client speaks gRPC over HTTP/2 only), and half-duplex
-bidirectional streaming over HTTP/1.1 for the client.
+bidirectional streaming over HTTP/1.1 for the client, and WebSocket streaming.
 
 ## Current results
 
-Measured with the committed, empty known-failing lists:
+Measured with connectconformance v1.0.9 on OTP 28 and Elixir 1.20.4:
 
-| Run | Passed | Failed | Total |
-| --- | ---: | ---: | ---: |
-| Server, `config/full.yaml` (gRPC, gRPC-Web and Connect) | 3820 | 0 | 3820 |
-| Client, `config/client.yaml`, Mint | 1052 | 0 | 1052 |
-| Client, `config/client.yaml`, Gun | 1052 | 0 | 1052 |
-| Client, `config/client.connect.yaml`, Mint | 1764 | 0 | 1764 |
-| Client, `config/client.connect.yaml`, Gun | 1764 | 0 | 1764 |
-| Client, `config/client.grpcweb.yaml`, Mint | 2046 | 0 | 2046 |
-| Client, `config/client.grpcweb.yaml`, Gun | 2046 | 0 | 2046 |
+| Run | Passed | Known failures | Unexpected failures | Total |
+| --- | ---: | ---: | ---: | ---: |
+| Server, `config/full.yaml` (gRPC, gRPC-Web and Connect) | 4096 | 0 | 0 | 4096 |
+| Client, `config/client.yaml`, Mint | 1088 | 4 | 0 | 1092 |
+| Client, `config/client.yaml`, Gun | 1088 | 4 | 0 | 1092 |
+| Client, `config/client.connect.yaml`, Mint | 1872 | 0 | 0 | 1872 |
+| Client, `config/client.connect.yaml`, Gun | 1872 | 0 | 0 | 1872 |
+| Client, `config/client.grpcweb.yaml`, Mint | 2130 | 0 | 0 | 2130 |
+| Client, `config/client.grpcweb.yaml`, Gun | 2130 | 0 | 0 | 2130 |
 
 When a regression or a new feature adds failures, add them to the matching list as grouped
 globs with the root cause written above each group, and remove them as the fixes land.

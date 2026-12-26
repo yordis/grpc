@@ -219,7 +219,7 @@ defmodule GRPC.Client.Adapters.Mint.StreamResponseProcess do
   end
 
   defp deadline_reset_error(
-         %Mint.HTTPError{reason: {:server_closed_request, :cancel}} = error,
+         %{__struct__: Mint.HTTPError, reason: {:server_closed_request, :cancel}} = error,
          deadline
        )
        when is_integer(deadline) do

@@ -298,13 +298,19 @@ if Code.ensure_loaded?(Mint.HTTP) do
       |> ConnectionProcess.start_link(host, port, opts)
     end
 
-    defp do_receive_data(%{payload: %{stream_response_pid: pid}}, request_type, opts)
+    defp do_receive_data(
+           %{payload: %{stream_response_pid: pid}} = grpc_stream,
+           request_type,
+           opts
+         )
          when request_type in [:bidirectional_stream, :server_stream] do
       produce_trailers? = opts[:return_headers] == true
       stream = StreamResponseProcess.build_stream(pid, produce_trailers?)
       headers_or_error = Enum.at(stream, 0)
       # if this check fails then an error tuple will be returned
       with {:headers, headers} <- headers_or_error do
+        stream = cancel_on_halt(stream, grpc_stream, pid, request_type)
+
         if opts[:return_headers] do
           {:ok, stream, %{headers: headers}}
         else
@@ -373,6 +379,20 @@ if Code.ensure_loaded?(Mint.HTTP) do
     end
 
     defp recv_timeout(_request_type, _opts), do: :infinity
+
+    defp cancel_on_halt(stream, grpc_stream, pid, :server_stream) do
+      Stream.transform(
+        stream,
+        fn -> false end,
+        fn item, completed? -> {[item], completed?} end,
+        fn _completed? -> {[], true} end,
+        fn completed? ->
+          unless completed?, do: give_up_on_request(grpc_stream, pid)
+        end
+      )
+    end
+
+    defp cancel_on_halt(stream, _grpc_stream, _pid, _request_type), do: stream
 
     # The caller stopped waiting on a request that is still open. Reset it so the
     # server stops working on it, and stop the process that buffers the response:

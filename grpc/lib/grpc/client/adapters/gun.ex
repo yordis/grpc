@@ -809,26 +809,20 @@ if Code.ensure_loaded?(:gun) do
        )}
     end
 
-    defp response_headers(200, headers, fin) do
-      headers = GRPC.Transport.HTTP2.decode_headers(headers)
+    defp response_headers(status, headers, fin) do
+      with :ok <- GRPC.Client.HTTPStatus.check(status, headers) do
+        headers = GRPC.Transport.HTTP2.decode_headers(headers)
 
-      if GRPC.Transport.HTTP2.grpc_content_type?(headers["content-type"]) do
-        {:response, headers, fin}
-      else
-        {:error,
-         GRPC.RPCError.exception(
-           GRPC.Status.unknown(),
-           "Unexpected content-type: #{inspect(headers["content-type"])}"
-         )}
+        if status != 200 or GRPC.Transport.HTTP2.grpc_content_type?(headers["content-type"]) do
+          {:response, headers, fin}
+        else
+          {:error,
+           GRPC.RPCError.exception(
+             GRPC.Status.unknown(),
+             "Unexpected content-type: #{inspect(headers["content-type"])}"
+           )}
+        end
       end
-    end
-
-    defp response_headers(status, _headers, _fin) do
-      {:error,
-       GRPC.RPCError.exception(
-         GRPC.Transport.HTTP2.status_from_http(status),
-         "status got is #{status} instead of 200"
-       )}
     end
 
     def retry_fun(retries, _opts) do
@@ -1237,7 +1231,12 @@ if Code.ensure_loaded?(:gun) do
       end
     end
 
-    defp check_trailers(_trailers), do: {:error, missing_status_error(<<>>)}
+    defp check_trailers(_trailers) do
+      GRPC.Client.Telemetry.mark_rpc_failure(:remote, nil)
+
+      {:error,
+       GRPC.RPCError.exception(GRPC.Status.unknown(), "Response ended without grpc-status")}
+    end
 
     defp parse_status(status, trailers) do
       if status == GRPC.Status.ok() do

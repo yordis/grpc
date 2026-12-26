@@ -343,7 +343,7 @@ if Code.ensure_loaded?(Mint.HTTP) do
     # the queue processor ask Mint for the window of a request it does not know.
     def handle_call({:stream_body, request_ref, _body}, _from, state)
         when not State.has_request_ref(state, request_ref) do
-      {:reply, :ok, state}
+      {:reply, {:error, @request_cancelled_error}, state}
     end
 
     def handle_call({:stream_body, request_ref, body}, from, state) do
@@ -616,10 +616,6 @@ if Code.ensure_loaded?(Mint.HTTP) do
       state
     end
 
-    defp process_response({:status, request_ref, 200}, state) do
-      State.update_response_status(state, request_ref, 200)
-    end
-
     # An informational status fails the call, so the request ends here. A server could
     # otherwise repeat it, each one an error item that restarts the receive timeout.
     defp process_response({:status, request_ref, status}, state) when status < 200 do
@@ -630,35 +626,36 @@ if Code.ensure_loaded?(Mint.HTTP) do
     end
 
     defp process_response({:status, request_ref, status}, state) do
-      state
-      |> State.update_response_status(request_ref, status)
-      |> consume_or_cancel_stream(
-        request_ref,
-        :error,
-        GRPC.RPCError.exception(
-          GRPC.Transport.HTTP2.status_from_http(status),
-          "status got is #{status} instead of 200"
-        )
-      )
+      State.update_response_status(state, request_ref, status)
     end
 
     defp process_response({:headers, request_ref, headers}, state) do
       if State.empty_headers?(state, request_ref) do
-        new_state = State.update_response_headers(state, request_ref, headers)
-        content_type = headers |> GRPC.Transport.HTTP2.decode_headers() |> Map.get("content-type")
+        status = state.requests[request_ref].response.status
 
-        if GRPC.Transport.HTTP2.grpc_content_type?(content_type) do
-          consume_or_cancel_stream(new_state, request_ref, :headers, headers)
-        else
-          error =
-            GRPC.RPCError.exception(
-              GRPC.Status.unknown(),
-              "Unexpected content-type: #{inspect(content_type)}"
-            )
+        case GRPC.Client.HTTPStatus.check(status, headers) do
+          :ok ->
+            content_type =
+              headers |> GRPC.Transport.HTTP2.decode_headers() |> Map.get("content-type")
 
-          new_state
-          |> consume_or_cancel_stream(request_ref, :error, error)
-          |> cancel_refused_stream(request_ref)
+            if status != 200 or GRPC.Transport.HTTP2.grpc_content_type?(content_type) do
+              new_state = State.update_response_headers(state, request_ref, headers)
+              consume_or_cancel_stream(new_state, request_ref, :headers, headers)
+            else
+              error =
+                GRPC.RPCError.exception(
+                  GRPC.Status.unknown(),
+                  "Unexpected content-type: #{inspect(content_type)}"
+                )
+
+              state
+              |> consume_or_cancel_stream(request_ref, :error, error)
+              |> cancel_refused_stream(request_ref)
+            end
+
+          {:error, error} ->
+            end_stream_response(State.stream_response_pid(state, request_ref), error)
+            cancel_refused_stream(state, request_ref)
         end
       else
         consume_or_cancel_stream(state, request_ref, :trailers, headers)

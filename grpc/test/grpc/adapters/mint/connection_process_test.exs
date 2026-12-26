@@ -303,7 +303,7 @@ defmodule GRPC.Client.Adapters.Mint.ConnectionProcessTest do
       assert new_state.conn == state.conn
     end
 
-    test "drops the body of a request that is gone, such as one that was cancelled", %{
+    test "rejects the body of a request that is gone without queuing it", %{
       request_ref: request_ref,
       state: state
     } do
@@ -316,7 +316,11 @@ defmodule GRPC.Client.Adapters.Mint.ConnectionProcessTest do
           state_without_ref
         )
 
-      assert {:reply, :ok, new_state} = response
+      assert {:reply, {:error, error}, new_state} = response
+
+      assert error ==
+               GRPC.RPCError.exception(GRPC.Status.cancelled(), "the request was cancelled")
+
       assert :queue.is_empty(new_state.request_stream_queue)
     end
   end
@@ -847,6 +851,50 @@ defmodule GRPC.Client.Adapters.Mint.ConnectionProcessTest do
     end
   end
 
+  describe "body writes after cancellation" do
+    setup :valid_connection
+
+    @tag :capture_log
+    test "keeps the connection usable when a cancelled request sends a late body",
+         %{process_pid: pid, request: {method, path, headers}} do
+      response_pid = start_unlinked_response_process()
+
+      {:ok, %{request_ref: request_ref}} =
+        ConnectionProcess.request(pid, method, path, headers, :stream,
+          stream_response_pid: response_pid
+        )
+
+      stream = %GRPC.Client.Stream{
+        channel: %{adapter: GRPC.Client.Adapters.Mint, adapter_payload: %{conn_pid: pid}},
+        payload: %{response: {:ok, %{request_ref: request_ref}}}
+      }
+
+      assert %{canceled: true} = cancelled_stream = GRPC.Stub.cancel(stream)
+      Process.unlink(pid)
+      on_exit(fn -> ConnectionProcess.disconnect(pid) end)
+
+      assert {:error, error} =
+               ConnectionProcess.stream_request_body(pid, request_ref, <<1, 2, 3>>)
+
+      assert error ==
+               GRPC.RPCError.exception(GRPC.Status.cancelled(), "the request was cancelled")
+
+      assert :ok = ConnectionProcess.stream_request_body(pid, request_ref, :eof)
+
+      assert ^cancelled_stream =
+               GRPC.Stub.send_request(cancelled_stream, %Routeguide.Point{}, end_stream: true)
+
+      assert {:error, %GRPC.RPCError{status: 1}} = GRPC.Stub.recv(cancelled_stream)
+      assert Process.alive?(pid)
+
+      %{stream: stream, pid: live_pid} =
+        start_feature_request(pid, method, "/routeguide.RouteGuide/GetFeature", headers)
+
+      assert [{:ok, %Routeguide.Feature{name: "1,2"}}] = Enum.to_list(stream)
+      assert_process_exits(live_pid)
+    end
+  end
+
   # Regression tests for https://github.com/elixir-grpc/grpc/issues/347: a
   # stream response process that exits mid-request must not take the shared
   # connection process, or the other requests on it, down.
@@ -1056,24 +1104,30 @@ defmodule GRPC.Client.Adapters.Mint.ConnectionProcessTest do
 
     test "reports the HTTP status to the stream response process",
          %{stream_response_pid: response_pid, state: state} do
-      # A proxy answering with a plain HTTP error: a HEADERS frame whose only
-      # header is `:status` (static table index 8) with the value "502".
-      stream_id = state.conn.next_stream_id - 2
-      headers_frame = <<5::24, 0x01, 0x04, stream_id::32, 0x08, 0x03, "502">>
-      message = {:tcp, state.conn.socket, headers_frame}
-
-      assert {:noreply, new_state} = ConnectionProcess.handle_info(message, state)
-
-      # the connection is untouched, only this request failed
-      assert Mint.HTTP.open?(new_state.conn)
-
-      # the caller-facing stream response process got the status as an error
+      assert {:noreply, _state} = receive_bad_gateway(state)
       response_state = :sys.get_state(response_pid)
 
       assert [
                {:error, %GRPC.RPCError{status: 14, message: "status got is 502 instead of 200"}}
-               | _headers
              ] = :queue.to_list(response_state.responses)
+    end
+
+    test "cancels the failed stream before the body arrives and keeps the connection open",
+         %{stream_response_pid: response_pid, state: state} do
+      assert Mint.HTTP.open_request_count(state.conn) == 1
+      assert {:noreply, new_state} = receive_bad_gateway(state)
+
+      assert Mint.HTTP.open_request_count(new_state.conn) == 0
+      assert new_state.requests == %{}
+      assert :sys.get_state(response_pid).done
+      assert Mint.HTTP.open?(new_state.conn)
+    end
+
+    defp receive_bad_gateway(state) do
+      # Send :status 502 without END_STREAM so the request stays open unless cancelled.
+      stream_id = state.conn.next_stream_id - 2
+      headers_frame = <<5::24, 0x01, 0x04, stream_id::32, 0x08, 0x03, "502">>
+      ConnectionProcess.handle_info({:tcp, state.conn.socket, headers_frame}, state)
     end
   end
 

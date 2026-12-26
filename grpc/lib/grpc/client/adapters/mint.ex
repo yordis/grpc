@@ -298,10 +298,19 @@ if Code.ensure_loaded?(Mint.HTTP) do
       |> ConnectionProcess.start_link(host, port, opts)
     end
 
-    defp do_receive_data(%{payload: %{stream_response_pid: pid}}, request_type, opts)
+    defp do_receive_data(
+           %{payload: %{stream_response_pid: pid}} = grpc_stream,
+           request_type,
+           opts
+         )
          when request_type in [:bidirectional_stream, :server_stream] do
       produce_trailers? = opts[:return_headers] == true
-      stream = StreamResponseProcess.build_stream(pid, produce_trailers?)
+
+      stream =
+        pid
+        |> StreamResponseProcess.build_stream(produce_trailers?, call_timeout(grpc_stream))
+        |> Stream.map(&deadline_error(&1, grpc_stream, pid))
+
       headers_or_error = Enum.at(stream, 0)
       # if this check fails then an error tuple will be returned
       with {:headers, headers} <- headers_or_error do
@@ -321,7 +330,7 @@ if Code.ensure_loaded?(Mint.HTTP) do
          when request_type in [:client_stream, :unary] do
       responses =
         pid
-        |> StreamResponseProcess.build_stream(true, recv_timeout(request_type, opts))
+        |> StreamResponseProcess.build_stream(true, recv_timeout(stream, request_type, opts))
         |> Enum.to_list()
 
       with :ok <- check_for_error(responses),
@@ -355,12 +364,22 @@ if Code.ensure_loaded?(Mint.HTTP) do
       end
     end
 
-    # Only unary receives are bounded. Server and bidirectional streams are
-    # consumed lazily by the caller, where a gap between messages is expected
-    # rather than a failure, and a client stream awaits its response through a
-    # separate `GRPC.Stub.recv/2` call, which `GRPC.Stub` documents as unbounded
-    # even though it fills in the same 10s default.
-    defp recv_timeout(:unary, opts) do
+    defp deadline_error({:error, :deadline_exceeded}, stream, pid) do
+      give_up_on_request(stream, pid)
+      GRPC.Client.Telemetry.mark_rpc_failure(:after_dispatch, :deadline)
+      {:error, GRPC.RPCError.exception(GRPC.Status.deadline_exceeded(), "deadline exceeded")}
+    end
+
+    defp deadline_error(response, _stream, _pid), do: response
+
+    defp call_timeout(%{payload: %{deadline: deadline}}) when is_integer(deadline),
+      do: {:deadline, deadline}
+
+    defp call_timeout(_stream), do: :infinity
+
+    # Unary receive options bound this wait. A client stream uses the deadline
+    # saved when the request started, or waits without a deadline.
+    defp recv_timeout(_stream, :unary, opts) do
       # An explicit `:deadline` wins: `GRPC.Stub` always fills in a `:timeout`,
       # so a deadline could never take effect otherwise. Both arrive here as a
       # float number of milliseconds, already negative for a deadline in the
@@ -372,7 +391,7 @@ if Code.ensure_loaded?(Mint.HTTP) do
       end
     end
 
-    defp recv_timeout(_request_type, _opts), do: :infinity
+    defp recv_timeout(stream, :client_stream, _opts), do: call_timeout(stream)
 
     # The caller stopped waiting on a request that is still open. Reset it so the
     # server stops working on it, and stop the process that buffers the response:
@@ -460,6 +479,7 @@ if Code.ensure_loaded?(Mint.HTTP) do
            body
          ) do
       headers = GRPC.Transport.HTTP2.client_headers_without_reserved(stream, opts)
+      deadline = request_deadline(opts[:timeout])
 
       {:ok, stream_response_pid} =
         StreamResponseProcess.start_link(stream, return_headers_for_request?(stream, opts))
@@ -478,7 +498,13 @@ if Code.ensure_loaded?(Mint.HTTP) do
       stream
       |> GRPC.Client.Stream.put_payload(:response, response)
       |> GRPC.Client.Stream.put_payload(:stream_response_pid, stream_response_pid)
+      |> GRPC.Client.Stream.put_payload(:deadline, deadline)
     end
+
+    defp request_deadline(timeout) when is_integer(timeout),
+      do: System.monotonic_time(:millisecond) + max(timeout, 0)
+
+    defp request_deadline(_timeout), do: nil
 
     defp get_headers_and_trailers(responses) do
       %{headers: Keyword.get(responses, :headers), trailers: Keyword.get(responses, :trailers)}

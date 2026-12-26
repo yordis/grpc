@@ -44,6 +44,33 @@ defmodule GRPC.Integration.ClientDeadlineResetTest do
     end
   end
 
+  test "Mint keeps a predeadline CANCEL reset when the caller reads after the deadline" do
+    channel = connect(Mint, {:manual, self()})
+    started_at = System.monotonic_time(:millisecond)
+
+    caller =
+      Task.async(fn ->
+        Helloworld.Greeter.Stub.say_hello(channel, %Helloworld.HelloRequest{}, timeout: 2_000)
+      end)
+
+    assert_receive {:request_ready, server}, 1_000
+    conn_pid = connection_pid(channel)
+    assert map_size(:sys.get_state(conn_pid).requests) == 1
+    true = :erlang.suspend_process(caller.pid)
+
+    try do
+      send(server, {:reset, self()})
+      assert_receive {:reset_sent, ^server}, 1_000
+      await_request_removed(conn_pid, started_at + 1_000)
+      Process.sleep(2_200)
+    after
+      true = :erlang.resume_process(caller.pid)
+    end
+
+    assert {:error, %GRPC.RPCError{status: status}} = Task.await(caller, 2_000)
+    refute status == @deadline_exceeded
+  end
+
   defp connect(adapter, reset_mode) do
     {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
     {:ok, port} = :inet.port(listen)
@@ -71,8 +98,28 @@ defmodule GRPC.Integration.ClientDeadlineResetTest do
     reset_notice = wait_for_reset(reset_mode)
     :ok = :gen_tcp.send(socket, frame(3, 0, stream, <<8::32>>))
     if reset_notice, do: send(reset_notice, {:reset_sent, self()})
-    Process.sleep(1_000)
+    Process.sleep(3_000)
     :gen_tcp.close(socket)
+  end
+
+  defp await_request_removed(conn_pid, deadline) do
+    if map_size(:sys.get_state(conn_pid).requests) == 0 do
+      assert System.monotonic_time(:millisecond) < deadline
+    else
+      assert System.monotonic_time(:millisecond) < deadline
+      Process.sleep(10)
+      await_request_removed(conn_pid, deadline)
+    end
+  end
+
+  defp connection_pid(%GRPC.Channel{pool: pool}) do
+    [{pool_pid, _}] =
+      Registry.lookup(GRPC.Client.Pool.Registry, {GRPC.Client.Pool.Server, pool})
+
+    [%{channel: %{adapter_payload: %{conn_pid: conn_pid}}}] =
+      pool_pid |> :sys.get_state() |> Map.fetch!(:channels) |> Map.values()
+
+    conn_pid
   end
 
   defp wait_for_reset({:manual, owner}) do

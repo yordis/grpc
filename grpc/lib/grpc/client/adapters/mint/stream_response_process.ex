@@ -25,8 +25,8 @@ defmodule GRPC.Client.Adapters.Mint.StreamResponseProcess do
 
   alias GRPC.Client.Adapter
 
-  def start_link(stream, send_headers_or_trailers?) do
-    GenServer.start_link(__MODULE__, {stream, send_headers_or_trailers?})
+  def start_link(stream, send_headers_or_trailers?, deadline \\ nil) do
+    GenServer.start_link(__MODULE__, {stream, send_headers_or_trailers?, deadline})
   end
 
   @doc """
@@ -111,9 +111,10 @@ defmodule GRPC.Client.Adapters.Mint.StreamResponseProcess do
   # Callbacks
 
   @impl true
-  def init({stream, send_headers_or_trailers?}) do
+  def init({stream, send_headers_or_trailers?, deadline}) do
     state = %{
       grpc_stream: stream,
+      deadline: deadline,
       send_headers_or_trailers: send_headers_or_trailers?,
       buffer: <<>>,
       responses: :queue.new(),
@@ -192,10 +193,11 @@ defmodule GRPC.Client.Adapters.Mint.StreamResponseProcess do
   end
 
   def handle_call(
-        {:consume_response, {:error, _error} = error},
+        {:consume_response, {:error, error}},
         _from,
         %{responses: responses} = state
       ) do
+    error = {:error, deadline_reset_error(error, state[:deadline])}
     state = Map.put(state, :grpc_status, :failed)
 
     {:reply, :ok, %{state | responses: :queue.in(error, responses)},
@@ -215,6 +217,16 @@ defmodule GRPC.Client.Adapters.Mint.StreamResponseProcess do
   def handle_call({:consume_response, :done}, _from, state) do
     {:reply, :ok, %{state | done: true}, {:continue, :produce_response}}
   end
+
+  defp deadline_reset_error(
+         %Mint.HTTPError{reason: {:server_closed_request, :cancel}} = error,
+         deadline
+       )
+       when is_integer(deadline) do
+    if System.monotonic_time(:millisecond) >= deadline, do: :deadline_exceeded, else: error
+  end
+
+  defp deadline_reset_error(error, _deadline), do: error
 
   defp unary_frames(%{grpc_type: type}) when type in [:unary, :client_stream],
     do: GRPC.Client.UnaryBody.new()

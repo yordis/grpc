@@ -9,7 +9,7 @@ defmodule GRPC.Client.Adapters.Mint.StreamResponseProcess do
   #
   # A single HTTP/2 data frame may carry more than one complete gRPC message.
   # Whenever a `:data` chunk arrives, the process concatenates it with any
-  # previously buffered bytes and then calls `drain_buffer/5` to decode *all*
+  # previously buffered bytes and then calls `drain_buffer/6` to decode *all*
   # complete messages in one pass before returning control. Only the incomplete
   # tail (if any) is kept in the buffer for the next chunk. This prevents
   # consumers from blocking on `:get_response` when the data is already
@@ -110,8 +110,8 @@ defmodule GRPC.Client.Adapters.Mint.StreamResponseProcess do
   @doc """
   Consume an incoming data or trailers/headers.
 
-  Returns `:ok`, `:cancel` when the request should be reset because the
-  response is over the message size limit, or `{:error, reason}` when the stream
+  Returns `:ok`, `:cancel` when the response is malformed or exceeds the
+  message size limit, or `{:error, reason}` when the stream
   response process is no longer alive (e.g. the caller gave up on the request).
   """
   def consume(pid, type, data) when type in @accepted_types do
@@ -426,17 +426,16 @@ defmodule GRPC.Client.Adapters.Mint.StreamResponseProcess do
 
   # Recursively decodes all complete gRPC messages from `buffer`, accumulating
   # each decoded response into `responses_queue`. Recursion terminates when
-  # `GRPC.Message.get_message/2` can no longer extract a full message from the
+  # `GRPC.Client.Decompress.get_message/3` can no longer extract a full message from the
   # remaining bytes, at which point the leftover buffer and the populated queue
-  # are returned as `{remaining_buffer, updated_queue}`. A message over the size
-  # limit ends the pass with `{:error, error, updated_queue}`.
+  # are returned as `{remaining_buffer, updated_queue}`. A refused message
+  # ends the pass with `{:error, error, updated_queue}`.
   defp drain_buffer(buffer, compressor, codec, res_mod, responses_queue, limit) do
     case GRPC.Client.Decompress.get_message(buffer, compressor, limit) do
       {:error, error} ->
         {:error, error, responses_queue}
 
       {{_, message}, rest} ->
-        # TODO: add code here to handle compressor headers
         case GRPC.Client.ReplyDecoder.decode(codec, message, res_mod) do
           {:ok, response} ->
             drain_buffer(

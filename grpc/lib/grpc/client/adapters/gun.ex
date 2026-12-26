@@ -670,8 +670,7 @@ if Code.ensure_loaded?(:gun) do
     end
 
     defp handle_streaming_nofin_response(stream, headers, opts, deadline) do
-      compressor = get_compressor(headers, stream.accepted_compressors)
-      response = response_stream(:nofin, stream, opts, deadline, compressor, headers)
+      response = response_stream(stream, headers, opts, deadline)
 
       if opts[:return_headers] do
         {:ok, response, %{headers: headers}}
@@ -929,16 +928,14 @@ if Code.ensure_loaded?(:gun) do
     end
 
     defp response_stream(
-           :nofin,
            %{
              response_mod: res_mod,
              codec: codec,
              payload: payload
            } = stream,
+           headers,
            opts,
-           deadline,
-           compressor,
-           headers
+           deadline
          ) do
       state = %{
         headers: headers,
@@ -949,8 +946,8 @@ if Code.ensure_loaded?(:gun) do
         need_more: true,
         opts: opts,
         response_mod: res_mod,
+        compressor: get_compressor(headers, stream.accepted_compressors),
         codec: codec,
-        compressor: compressor,
         deadline: deadline,
         ended: false
       }

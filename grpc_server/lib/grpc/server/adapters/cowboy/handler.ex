@@ -134,7 +134,7 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
       {:error, error} ->
         Logger.error(fn -> inspect(error) end)
         trailers = HTTP2.server_trailers(error.status, error.message)
-        req = :cowboy_req.set_resp_headers(error_content_type(req), req)
+        req = :cowboy_req.set_resp_header("content-type", error_content_type(req, server), req)
         req = send_error_trailers(req, 200, trailers, state)
         {:ok, req, state}
     end
@@ -142,10 +142,18 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
 
   # A gRPC client reads the status of a call that failed before it started only from a
   # response whose content type is its own.
-  defp error_content_type(req) do
+  defp error_content_type(req, server) do
     case :cowboy_req.header("content-type", req) do
-      "application/grpc" <> _ = content_type -> %{"content-type" => content_type}
-      _ -> %{"content-type" => "application/grpc"}
+      "application/grpc+" <> subtype = content_type ->
+        if Enum.any?(server.__meta__(:codecs), &(&1.name() == subtype)),
+          do: content_type,
+          else: "application/grpc"
+
+      "application/grpc-web" <> _ = content_type ->
+        content_type
+
+      _ ->
+        "application/grpc"
     end
   end
 
@@ -166,7 +174,6 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
 
   defp validate_connect_timeout(_access_mode, _headers), do: :ok
 
-  # A gRPC-Web response echoes a grpc-web content-type, never application/grpc.
   defp request_timeout_ms(:connectrpc, headers) do
     with t when is_binary(t) <- Map.get(headers, "connect-timeout-ms"),
          {ms, ""} when ms >= 0 <- Integer.parse(t) do
@@ -183,14 +190,9 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
     end
   end
 
-  defp response_headers(%{access_mode: :grpcweb, codec: codec} = stream) do
-    case HTTP2.server_headers(stream) do
-      %{"content-type" => "application/grpc-web" <> _} = headers ->
-        headers
-
-      headers ->
-        Map.put(headers, "content-type", "application/grpc-web+#{codec.name()}")
-    end
+  defp response_headers(%{access_mode: :grpcweb, codec: codec} = stream)
+       when codec != GRPC.Codec.WebText do
+    Map.put(HTTP2.server_headers(stream), "content-type", "application/grpc-web+#{codec.name()}")
   end
 
   defp response_headers(%{access_mode: :connectrpc, codec: codec} = stream) do
@@ -1503,16 +1505,11 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
   end
 
   defp send_error(req, error, state, reason) do
-    custom_trailers =
+    trailers =
       state
       |> Map.get(:resp_trailers, %{})
       |> HTTP2.encode_metadata()
-
-    trailers =
-      Map.merge(
-        custom_trailers,
-        HTTP2.server_trailers(error.status, error.message, error.details)
-      )
+      |> Map.merge(HTTP2.server_trailers(error.status, error.message, error.details))
 
     status =
       if state.access_mode == :http_transcoding,
@@ -1588,7 +1585,7 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
     # which has the MSB set to 1.
     {:ok, data, _length} =
       trailers
-      |> Enum.map_join(fn {k, v} -> "#{k}: #{v}\r\n" end)
+      |> Enum.map_join(fn {k, v} -> "#{k}: #{String.trim(v)}\r\n" end)
       |> GRPC.Message.to_data(message_flag: @trailers_flag)
 
     packed =

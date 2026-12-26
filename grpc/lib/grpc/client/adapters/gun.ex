@@ -820,8 +820,8 @@ if Code.ensure_loaded?(:gun) do
       end
     end
 
-    defp parse_trailers(trailers) do
-      status = String.to_integer(trailers["grpc-status"])
+    defp parse_trailers(%{"grpc-status" => grpc_status} = trailers) do
+      status = String.to_integer(grpc_status)
 
       if status == GRPC.Status.ok() do
         :ok
@@ -836,6 +836,13 @@ if Code.ensure_loaded?(:gun) do
         GRPC.Client.Telemetry.mark_rpc_failure(:remote, nil)
         {:error, rpc_error}
       end
+    end
+
+    defp parse_trailers(_trailers) do
+      GRPC.Client.Telemetry.mark_rpc_failure(:remote, nil)
+
+      {:error,
+       GRPC.RPCError.exception(GRPC.Status.unknown(), "Response ended without grpc-status")}
     end
 
     defp get_compressor(%{"grpc-encoding" => encoding} = _headers, accepted_compressors) do

@@ -125,6 +125,17 @@ defmodule GRPC.Client.Adapters.Mint.StreamResponseProcess do
     {:noreply, put_in(state[:from], from), {:continue, :produce_response}}
   end
 
+  # Mint reports trailers-only responses as headers. Any data or separate
+  # trailers prove that an initial OK was not the final status.
+  def handle_call(
+        {:consume_response, {type, _}} = event,
+        from,
+        %{grpc_status: :initial_ok} = state
+      )
+      when type in [:data, :trailers] do
+    handle_call(event, from, %{state | grpc_status: :pending})
+  end
+
   # After a refused reply the rest of the body can't be framed
   # any more, so it is dropped, and the connection process is told to cancel again.
   def handle_call({:consume_response, {:data, _data}}, _from, %{failed: true} = state) do
@@ -317,7 +328,8 @@ defmodule GRPC.Client.Adapters.Mint.StreamResponseProcess do
 
       status ->
         response = get_headers_response(headers, type, String.to_integer(status))
-        {response, Map.put(state, :grpc_status, :received)}
+        status_state = if match?({:headers, _}, response), do: :initial_ok, else: :received
+        {response, Map.put(state, :grpc_status, status_state)}
     end
   end
 

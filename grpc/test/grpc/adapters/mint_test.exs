@@ -322,6 +322,24 @@ defmodule GRPC.Client.Adapters.MintTest do
       assert {:error, %GRPC.RPCError{status: 2}} = receive_reply(reply)
     end
 
+    test "an initial grpc-status cannot complete a reply with data", %{reply: reply} do
+      reply = Keyword.update!(reply, :headers, &[{"grpc-status", "0"} | &1])
+
+      assert {:error, %GRPC.RPCError{status: 2}} = receive_reply(reply)
+      assert {:ok, responses} = receive_reply(reply, :server_stream)
+      assert [ok: _, error: %GRPC.RPCError{status: 2}] = Enum.to_list(responses)
+
+      assert {:error, %GRPC.RPCError{status: 5}} =
+               receive_reply(reply ++ [trailers: [{"grpc-status", "5"}]])
+    end
+
+    test "separate trailers must carry the status even on an empty stream" do
+      headers = [{"content-type", "application/grpc"}, {"grpc-status", "0"}]
+      reply = [headers: headers, trailers: [{"x-request-id", "abc"}]]
+      assert {:ok, responses} = receive_reply(reply, :server_stream)
+      assert [error: %GRPC.RPCError{status: 2}] = Enum.to_list(responses)
+    end
+
     test "returns UNKNOWN when trailers omit grpc-status", %{reply: reply} do
       assert {:error, %GRPC.RPCError{status: 2}} =
                receive_reply(reply ++ [trailers: [{"x-request-id", "abc"}]])

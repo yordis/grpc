@@ -22,6 +22,35 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
   # Cowboy's own default for how much `read_body` collects before it returns.
   @default_read_length 8_000_000
 
+  defmodule State do
+    @moduledoc false
+
+    # Cowboy also passes the original route options to terminate/3 if init/2 crashes.
+    @enforce_keys [:endpoint, :server, :route, :opts]
+    defstruct [
+      :endpoint,
+      :server,
+      :route,
+      :opts,
+      :pid,
+      :stream,
+      :started_at,
+      :handling_timer,
+      :pending_reader,
+      :access_mode,
+      :codec,
+      :compressor,
+      :exception_log_filter,
+      :max_body_size,
+      custom_resp_headers?: false,
+      resp_trailers: %{},
+      body_bytes_read: 0,
+      # Payload bytes left in this frame and the partial five-byte prefix of the next.
+      frame_remaining: 0,
+      frame_prefix: <<>>
+    ]
+  end
+
   @doc """
   This function is meant to be called whenever a new request arrives to an existing connection.
   This handler works mainly with two linked processes.
@@ -31,7 +60,7 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
   which is the point where we call the functions implemented by users (aka the modules who use
   the `GRPC.Server` macro)
   """
-  def init(req, {endpoint, {_name, server}, route, opts} = state) do
+  def init(req, %State{endpoint: endpoint, server: server, route: route, opts: opts} = state) do
     http_method = extract_http_method(req)
     exception_log_filter = extract_exception_log_filter_opt(opts)
 
@@ -82,29 +111,19 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
 
       max_body_size = Map.get(opts, :max_body_size) || @default_max_body_size
 
-      {
-        :cowboy_loop,
-        req,
-        %{
-          pid: server_rpc_pid,
+      state = %State{
+        state
+        | pid: server_rpc_pid,
           stream: stream,
-          endpoint: endpoint,
-          route: route,
           started_at: started_at,
           handling_timer: timer_ref,
-          pending_reader: nil,
           access_mode: access_mode,
-          custom_resp_headers?: false,
           codec: codec,
           exception_log_filter: exception_log_filter,
-          max_body_size: max_body_size,
-          body_bytes_read: 0,
-          # Position in the gRPC framing of the request body: the bytes left in the
-          # current message, and the part of the next 5-byte prefix seen so far.
-          frame_remaining: 0,
-          frame_prefix: <<>>
-        }
+          max_body_size: max_body_size
       }
+
+      {:cowboy_loop, req, state}
     else
       {:error, error} ->
         Logger.error(fn -> inspect(error) end)
@@ -418,7 +437,7 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
 
   def info({:read_full_body, ref, pid}, req, state) do
     limits = %{max_bytes: state.max_body_size, check_prefix?: state.access_mode == :grpc}
-    {s, body, req} = read_full_body(req, [], 0, state[:handling_timer], limits)
+    {s, body, req} = read_full_body(req, [], 0, state.handling_timer, limits)
     send(pid, {ref, {s, body}})
     {:ok, req, state}
   catch
@@ -437,7 +456,7 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
   end
 
   def info({:read_body, ref, pid}, req, state) do
-    opts = read_length_opt(state, timeout_left_opt(state[:handling_timer]))
+    opts = read_length_opt(state, timeout_left_opt(state.handling_timer))
 
     case async_read_body(req, opts) do
       {:send, {s, body, req}} ->
@@ -550,7 +569,7 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
       if opts[:compress] == false do
         nil
       else
-        state[:compressor]
+        state.compressor
       end
 
     accepted_encodings =
@@ -626,14 +645,11 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
   end
 
   def info({:set_resp_trailers, trailers}, req, state) do
-    {:ok, req, Map.put(state, :resp_trailers, trailers)}
+    {:ok, req, %{state | resp_trailers: trailers}}
   end
 
   def info({:stream_trailers, trailers}, req, state) do
-    metadata =
-      state
-      |> Map.get(:resp_trailers, %{})
-      |> GRPC.Transport.HTTP2.encode_metadata()
+    metadata = HTTP2.encode_metadata(state.resp_trailers)
 
     all_trailers = Map.merge(trailers, metadata)
 
@@ -660,7 +676,7 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
 
     if is_binary(accept_encoding) do
       req = :cowboy_req.set_resp_headers(%{"grpc-encoding" => compressor.name()}, req)
-      {:ok, req, Map.put(state, :compressor, compressor)}
+      {:ok, req, %{state | compressor: compressor}}
     else
       {:ok, req, state}
     end
@@ -706,13 +722,8 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
     {:stop, req, state}
   end
 
-  def terminate(reason, req, state = %{pid: _pid}) do
+  def terminate(reason, req, %State{} = state) do
     abort_rpc(state, reason)
-    drain_request_body(req, state)
-    :ok
-  end
-
-  def terminate(_reason, req, state) do
     drain_request_body(req, state)
     :ok
   end
@@ -727,7 +738,7 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
        ) do
     deadline = System.monotonic_time(:millisecond) + @drain_max_time
 
-    case is_map(state) && Map.get(state, :pending_reader) do
+    case state.pending_reader do
       {read_ref, _pid, _ref} ->
         receive do
           {:request_body, ^read_ref, :fin, _length, _body} ->
@@ -859,7 +870,7 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
   # Each chunk is also walked for message length prefixes, so a message that claims
   # to be over `:max_message_length` is refused when its prefix arrives.
   defp track_body_bytes(state, body) do
-    total = Map.get(state, :body_bytes_read, 0) + byte_size(body)
+    total = state.body_bytes_read + byte_size(body)
 
     if total > state.max_body_size do
       {:too_large, total}
@@ -1014,7 +1025,7 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
   # keeps the event to one per call; it lives in the cowboy request process,
   # which handles this call only.
   defp abort_rpc(state, reason) do
-    case Map.get(state, :pid) do
+    case state.pid do
       pid when is_pid(pid) ->
         if Process.alive?(pid) do
           unless Process.put(@abort_published, true) do
@@ -1139,8 +1150,7 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
 
   defp send_error(req, error, state, reason) do
     trailers =
-      state
-      |> Map.get(:resp_trailers, %{})
+      state.resp_trailers
       |> HTTP2.encode_metadata()
       |> Map.merge(HTTP2.server_trailers(error.status, error.message, error.details))
 

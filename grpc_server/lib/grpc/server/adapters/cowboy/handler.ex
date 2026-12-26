@@ -1104,7 +1104,7 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
 
     req =
       if state.custom_resp_headers? and state.access_mode != :http_transcoding do
-        check_sent_resp(req, status),
+        check_sent_resp(req, status)
       else
         req
       end

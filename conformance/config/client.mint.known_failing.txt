@@ -3,3 +3,7 @@
 # INTERNAL immediately; connectconformance v1.0.9 expects UNIMPLEMENTED even though
 # the server sends grpc-status: 0. Preserve the upstream bounded-read behavior.
 gRPC Unexpected Responses/**/multiple-responses
+# Upstream Mint reports INTERNAL when a unary or client-stream response has
+# grpc-status: 0 but no reply message. connectconformance v1.0.9 expects
+# UNIMPLEMENTED for the same response.
+gRPC Unexpected Responses/**/ok-but-no-response

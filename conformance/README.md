@@ -4,9 +4,11 @@ This directory runs the [connectrpc/conformance](https://github.com/connectrpc/c
 suite against the Elixir gRPC library, as a server (`bin/server`) and as a client (`bin/client`).
 
 All enabled server, Connect client, and gRPC-Web client cases pass. Four gRPC client cases
-per adapter are known failures: upstream rejects a second unary or client-stream reply frame
-with INTERNAL, while connectconformance v1.0.9 expects UNIMPLEMENTED. WebSocket streaming
-is not implemented or enabled. There is no flaky list: an intermittent failure is a bug.
+per adapter are known failures because upstream rejects a second unary or client-stream
+reply frame with INTERNAL, while connectconformance v1.0.9 expects UNIMPLEMENTED. Mint
+has four additional cases where a successful response has no reply message. The merged
+upstream behavior reports INTERNAL, while the runner expects UNIMPLEMENTED. WebSocket
+streaming is not implemented or enabled. There is no flaky list: an intermittent failure is a bug.
 
 ## Setup
 
@@ -109,7 +111,7 @@ Measured with connectconformance v1.0.9 on OTP 28 and Elixir 1.20.4:
 | Run | Passed | Known failures | Unexpected failures | Total |
 | --- | ---: | ---: | ---: | ---: |
 | Server, `config/full.yaml` (gRPC, gRPC-Web and Connect) | 4096 | 0 | 0 | 4096 |
-| Client, `config/client.yaml`, Mint | 1088 | 4 | 0 | 1092 |
+| Client, `config/client.yaml`, Mint | 1084 | 8 | 0 | 1092 |
 | Client, `config/client.yaml`, Gun | 1088 | 4 | 0 | 1092 |
 | Client, `config/client.connect.yaml`, Mint | 1872 | 0 | 0 | 1872 |
 | Client, `config/client.connect.yaml`, Gun | 1872 | 0 | 0 | 1872 |

@@ -210,8 +210,9 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
 
   # A gRPC response names gRPC in its content type, whatever the codec. Only a transcoded
   # response is plain `application/json`.
-  defp response_headers(%{access_mode: :grpc, codec: codec}),
-    do: %{"content-type" => "application/grpc+#{codec.name()}"}
+  defp response_headers(%{access_mode: :grpc, codec: codec} = stream) do
+    Map.put(HTTP2.server_headers(stream), "content-type", "application/grpc+#{codec.name()}")
+  end
 
   defp response_headers(stream), do: HTTP2.server_headers(stream)
 

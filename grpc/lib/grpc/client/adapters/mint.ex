@@ -396,8 +396,7 @@ if Code.ensure_loaded?(Mint.HTTP) do
             [] ->
               GRPC.Client.Telemetry.mark_rpc_failure(:remote, nil)
 
-              {:error,
-               GRPC.RPCError.exception(GRPC.Status.unimplemented(), "Missing response message.")}
+              {:error, missing_reply_error(stream)}
 
             _several ->
               GRPC.Client.Telemetry.mark_rpc_failure(:remote, nil)
@@ -440,6 +439,12 @@ if Code.ensure_loaded?(Mint.HTTP) do
           {:error, rpc_error({:error, error})}
       end
     end
+
+    defp missing_reply_error(%{channel: %{protocol: :grpc}}),
+      do: GRPC.RPCError.exception(GRPC.Status.internal(), "Missing reply message")
+
+    defp missing_reply_error(_stream),
+      do: GRPC.RPCError.exception(GRPC.Status.unimplemented(), "Missing response message.")
 
     defp reset_at_deadline?(%{payload: %{deadline: deadline}}),
       do: GRPC.Client.ResetCode.at_deadline?(deadline)

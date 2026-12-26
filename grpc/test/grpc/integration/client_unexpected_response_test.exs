@@ -47,18 +47,20 @@ defmodule GRPC.Integration.ClientUnexpectedResponseTest do
     describe "with the #{inspect(adapter)} adapter" do
       @describetag adapter: adapter
 
-      test "a unary reply with an OK status and no message is unimplemented", %{adapter: adapter} do
+      test "a unary reply with an OK status and no message reports an error", %{adapter: adapter} do
         port = ScriptedH2Server.start([{:headers, @ok_headers}, {:headers, @ok_trailers, :fin}])
+        expected_status = if adapter == Mint, do: @internal, else: @unimplemented
 
-        assert {:error, %GRPC.RPCError{status: @unimplemented}} =
+        assert {:error, %GRPC.RPCError{status: ^expected_status}} =
                  adapter |> then(&connect(port, &1)) |> unary()
       end
 
-      test "a client stream reply with an OK status and no message is unimplemented",
+      test "a client stream reply with an OK status and no message reports an error",
            %{adapter: adapter} do
         port = ScriptedH2Server.start([{:headers, @ok_headers}, {:headers, @ok_trailers, :fin}])
+        expected_status = if adapter == Mint, do: @internal, else: @unimplemented
 
-        assert {:error, %GRPC.RPCError{status: @unimplemented}} =
+        assert {:error, %GRPC.RPCError{status: ^expected_status}} =
                  adapter |> then(&connect(port, &1)) |> client_stream()
       end
 
@@ -201,5 +203,23 @@ defmodule GRPC.Integration.ClientUnexpectedResponseTest do
                  adapter |> then(&connect(port, &1)) |> unary()
       end
     end
+  end
+
+  test "a gRPC-Web unary reply with an OK status and no message reports UNIMPLEMENTED" do
+    trailers = "grpc-status: 0\r\n"
+
+    port =
+      ScriptedH2Server.start([
+        {:headers, [{":status", "200"}, {"content-type", "application/grpc-web+proto"}]},
+        {:data, <<0x80, byte_size(trailers)::32, trailers::binary>>, :fin}
+      ])
+
+    channel =
+      ScriptedH2Server.connect(port, Mint,
+        protocol: :grpc_web,
+        adapter_opts: [protocols: [:http2]]
+      )
+
+    assert {:error, %GRPC.RPCError{status: @unimplemented}} = unary(channel)
   end
 end

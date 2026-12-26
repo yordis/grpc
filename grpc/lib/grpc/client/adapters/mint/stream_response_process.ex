@@ -181,6 +181,15 @@ defmodule GRPC.Client.Adapters.Mint.StreamResponseProcess do
     end
   end
 
+  def handle_call(
+        {:consume_response, {type, _}} = event,
+        from,
+        %{terminated: :initial_status} = state
+      )
+      when type in [:data, :trailers] do
+    handle_call(event, from, %{state | terminated: false})
+  end
+
   # After a refused reply the rest of the body cannot be framed
   # any more, so it is dropped, and the connection process is told to cancel again.
   def handle_call({:consume_response, {:data, _data}}, _from, %{failed: true} = state) do
@@ -228,7 +237,13 @@ defmodule GRPC.Client.Adapters.Mint.StreamResponseProcess do
 
   # The stream ended. Without a `grpc-status` or an error the call did not complete.
   def handle_call({:consume_response, :done}, _from, %{terminated: false} = state) do
-    error = {:error, %{missing_status_error(state.buffer) | headers: Map.get(state, :headers)}}
+    error =
+      {:error,
+       %{
+         missing_status_error(state.buffer, Map.get(state, :headers))
+         | headers: Map.get(state, :headers)
+       }}
+
     responses = :queue.in(error, state.responses)
 
     {:reply, :ok, %{state | responses: responses, terminated: true, done: true},
@@ -242,7 +257,13 @@ defmodule GRPC.Client.Adapters.Mint.StreamResponseProcess do
         %{terminated: :status, buffer: buffer} = state
       )
       when buffer != <<>> do
-    error = {:error, %{missing_status_error(buffer) | headers: Map.get(state, :headers)}}
+    error =
+      {:error,
+       %{
+         missing_status_error(buffer, Map.get(state, :headers))
+         | headers: Map.get(state, :headers)
+       }}
+
     responses = :queue.in(error, state.responses)
 
     {:reply, :ok, %{state | responses: responses, terminated: true, done: true},
@@ -461,7 +482,12 @@ defmodule GRPC.Client.Adapters.Mint.StreamResponseProcess do
 
     case parse_status(decoded_trailers["grpc-status"]) do
       nil when type == :trailers ->
-        {:error, with_metadata(missing_status_error(<<>>), response_headers, decoded_trailers)}
+        {:error,
+         with_metadata(
+           missing_status_error(<<>>, response_headers),
+           response_headers,
+           decoded_trailers
+         )}
 
       nil ->
         {type, decoded_trailers}
@@ -509,16 +535,21 @@ defmodule GRPC.Client.Adapters.Mint.StreamResponseProcess do
     end
   end
 
-  # An error, or headers carrying a `grpc-status`, end the response.
+  # An error, or trailers carrying a `grpc-status`, end the response.
   defp terminal?({:error, _}), do: true
-  defp terminal?({_type, %{"grpc-status" => _}}), do: :status
+  defp terminal?({:headers, %{"grpc-status" => _}}), do: :initial_status
+  defp terminal?({:trailers, %{"grpc-status" => _}}), do: :status
   defp terminal?(_response), do: false
 
-  defp missing_status_error(<<>>) do
+  defp missing_status_error(<<>>, nil) do
     GRPC.RPCError.exception(GRPC.Status.internal(), "Missing grpc-status in the response.")
   end
 
-  defp missing_status_error(_incomplete_message) do
+  defp missing_status_error(<<>>, _response_headers) do
+    GRPC.RPCError.exception(GRPC.Status.unknown(), "Response ended without grpc-status")
+  end
+
+  defp missing_status_error(_incomplete_message, _response_headers) do
     GRPC.RPCError.exception(
       GRPC.Status.internal(),
       "The response ended in the middle of a message."

@@ -227,7 +227,7 @@ if Code.ensure_loaded?(Mint.HTTP) do
 
     def handle_call({:stream_body, request_ref, _body}, _from, state)
         when not State.has_request_ref(state, request_ref) do
-      {:reply, :ok, state}
+      {:reply, {:error, @request_cancelled_error}, state}
     end
 
     def handle_call({:stream_body, request_ref, body}, from, state) do

@@ -49,6 +49,7 @@ if Code.ensure_loaded?(Mint.HTTP) do
     @default_transport_opts [timeout: 20_000, nodelay: true]
     @cleanup_timeout 1_000
     @unavailable GRPC.Status.unavailable()
+    @cancelled GRPC.Status.cancelled()
 
     @doc """
     Connects using Mint based on the provided configs. Options
@@ -146,9 +147,16 @@ if Code.ensure_loaded?(Mint.HTTP) do
           opts
         ) do
       {:ok, data, _} = GRPC.Message.to_data(message, opts)
-      :ok = stream_body(stream, pid, request_ref, data)
-      if opts[:send_end_stream], do: stream_body(stream, pid, request_ref, :eof)
-      stream
+
+      case stream_body(stream, pid, request_ref, data) do
+        :ok ->
+          if opts[:send_end_stream], do: stream_body(stream, pid, request_ref, :eof)
+          stream
+
+        {:error, %GRPC.RPCError{status: @cancelled}} ->
+          # The RPC may already have completed. Preserve its result for recv/2.
+          stream
+      end
     end
 
     @impl true

@@ -94,6 +94,7 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
           handling_timer: timer_ref,
           pending_reader: nil,
           access_mode: access_mode,
+          custom_resp_headers?: false,
           codec: codec,
           exception_log_filter: exception_log_filter,
           max_body_size: max_body_size,
@@ -621,7 +622,7 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
 
   def info({:set_resp_headers, headers}, req, state) do
     req = :cowboy_req.set_resp_headers(headers, req)
-    {:ok, req, state}
+    {:ok, req, %{state | custom_resp_headers?: true}}
   end
 
   def info({:set_resp_trailers, trailers}, req, state) do
@@ -1100,6 +1101,13 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
         else: 200
 
     abort_rpc(state, reason)
+
+    req =
+      if state.custom_resp_headers? and state.access_mode != :http_transcoding do
+        check_sent_resp(req, status)
+      else
+        req
+      end
 
     send_error_trailers(req, status, trailers, state)
   end

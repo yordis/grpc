@@ -830,6 +830,34 @@ defmodule GRPC.Client.Adapters.Mint.ConnectionProcessTest do
     end
   end
 
+  describe "body writes after cancellation" do
+    setup :valid_connection
+
+    @tag :capture_log
+    test "keeps the connection usable when a cancelled request sends a late body",
+         %{process_pid: pid, request: {method, path, headers}} do
+      response_pid = start_unlinked_response_process()
+
+      {:ok, %{request_ref: request_ref}} =
+        ConnectionProcess.request(pid, method, path, headers, :stream,
+          stream_response_pid: response_pid
+        )
+
+      assert :ok = ConnectionProcess.cancel(pid, request_ref)
+      Process.unlink(pid)
+      on_exit(fn -> ConnectionProcess.disconnect(pid) end)
+
+      assert :ok = ConnectionProcess.stream_request_body(pid, request_ref, <<1, 2, 3>>)
+      assert Process.alive?(pid)
+
+      %{stream: stream, pid: live_pid} =
+        start_feature_request(pid, method, "/routeguide.RouteGuide/GetFeature", headers)
+
+      assert [{:ok, %Routeguide.Feature{name: "1,2"}}] = Enum.to_list(stream)
+      assert_process_exits(live_pid)
+    end
+  end
+
   # Regression tests for https://github.com/elixir-grpc/grpc/issues/347: a
   # stream response process that exits mid-request must not take the shared
   # connection process, or the other requests on it, down.

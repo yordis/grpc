@@ -465,10 +465,10 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
         {:ok, req, %{s | pending_reader: nil}}
 
       {:too_large, total} ->
-        body_too_large(req, s, total)
+        body_too_large(req, %{s | pending_reader: nil}, total)
 
       {:message_too_large, error} ->
-        message_too_large(req, s, error)
+        message_too_large(req, %{s | pending_reader: nil}, error)
     end
   end
 
@@ -492,10 +492,10 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
         {:ok, req, s}
 
       {:too_large, total} ->
-        body_too_large(req, s, total)
+        body_too_large(req, %{s | pending_reader: nil}, total)
 
       {:message_too_large, error} ->
-        message_too_large(req, s, error)
+        message_too_large(req, %{s | pending_reader: nil}, error)
     end
   end
 
@@ -706,13 +706,62 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
     {:stop, req, state}
   end
 
-  def terminate(reason, _req, state = %{pid: _pid}) do
+  def terminate(reason, req, state = %{pid: _pid}) do
     abort_rpc(state, reason)
+    drain_request_body(req, state)
     :ok
   end
 
-  def terminate(_reason, _req, _state) do
+  def terminate(_reason, req, state) do
+    drain_request_body(req, state)
     :ok
+  end
+
+  @drain_max_bytes 1_000_000
+  @drain_max_time 1_000
+  @drain_quiet_time 200
+
+  defp drain_request_body(
+         %{version: :"HTTP/1.1", has_body: true, body_length: :undefined} = req,
+         state
+       ) do
+    deadline = System.monotonic_time(:millisecond) + @drain_max_time
+
+    case is_map(state) && Map.get(state, :pending_reader) do
+      {read_ref, _pid, _ref} ->
+        receive do
+          {:request_body, ^read_ref, :fin, _length, _body} ->
+            :ok
+
+          {:request_body, ^read_ref, :nofin, body} ->
+            do_drain_request_body(req, byte_size(body), deadline)
+        after
+          @drain_quiet_time -> :ok
+        end
+
+      _ ->
+        do_drain_request_body(req, 0, deadline)
+    end
+  end
+
+  defp drain_request_body(_req, _state), do: :ok
+
+  defp do_drain_request_body(req, drained, deadline) do
+    remaining_time = deadline - System.monotonic_time(:millisecond)
+
+    if drained >= @drain_max_bytes or remaining_time <= 0 do
+      :ok
+    else
+      quiet_time = min(remaining_time, @drain_quiet_time)
+      length = min(64_000, @drain_max_bytes - drained)
+
+      case :cowboy_req.read_body(req, %{length: length, period: quiet_time, timeout: quiet_time}) do
+        {:ok, _data, _req} -> :ok
+        {:more, data, req} -> do_drain_request_body(req, drained + byte_size(data), deadline)
+      end
+    end
+  catch
+    _, _ -> :ok
   end
 
   def call_rpc(server, path, stream) do

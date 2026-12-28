@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+
+[ "$#" -eq 4 ]
+[ "$1" = "-fsSL" ]
+[ "$2" = "-o" ]
+
+printf '%s' "$4" > "$FETCH_RUNNER_CAPTURE"
+printf 'corrupted archive' > "$3"

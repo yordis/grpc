@@ -9,31 +9,14 @@ defmodule Conformance.FetchRunnerTest do
     on_exit(fn -> File.rm_rf!(dir) end)
 
     bin = Path.join(dir, "bin")
-    mock_bin = Path.join(dir, "mock-bin")
+    fixture_bin = Path.expand("../fixtures/bin", __DIR__)
     File.mkdir_p!(bin)
-    File.mkdir_p!(mock_bin)
     runner = Path.join(bin, "fetch-runner")
     File.cp!(source, runner)
 
     capture = Path.join(dir, "requested-url")
-    curl = Path.join(mock_bin, "curl")
 
-    File.write!(curl, """
-    #!/bin/sh
-    while [ "$#" -gt 0 ]; do
-      case "$1" in
-        -o) shift; output="$1" ;;
-        https://*) url="$1" ;;
-      esac
-      shift
-    done
-    printf '%s' "$url" > "$FETCH_RUNNER_CAPTURE"
-    printf 'corrupted archive' > "$output"
-    """)
-
-    File.chmod!(curl, 0o755)
-
-    %{dir: dir, runner: runner, capture: capture, mock_bin: mock_bin}
+    %{dir: dir, runner: runner, capture: capture, fixture_bin: fixture_bin}
   end
 
   test "downloads the pinned v1.0.9 runner for this host", fixture do
@@ -51,7 +34,7 @@ defmodule Conformance.FetchRunnerTest do
     File.mkdir_p!(cache)
     File.write!(Path.join(cache, "VERSION"), "v1.0.9\n")
 
-    File.write!(cached_runner, "#!/bin/sh\necho tampered\n")
+    File.write!(cached_runner, "tampered cached runner")
     File.chmod!(cached_runner, 0o755)
 
     {output, status} = run_fetcher(fixture)
@@ -65,7 +48,7 @@ defmodule Conformance.FetchRunnerTest do
   defp run_fetcher(fixture) do
     System.cmd("sh", [fixture.runner],
       env: [
-        {"PATH", fixture.mock_bin <> ":" <> System.get_env("PATH", "")},
+        {"PATH", fixture.fixture_bin <> ":" <> System.get_env("PATH", "")},
         {"FETCH_RUNNER_CAPTURE", fixture.capture},
         {"TMPDIR", fixture.dir}
       ],

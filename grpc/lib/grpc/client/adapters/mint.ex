@@ -171,6 +171,8 @@ if Code.ensure_loaded?(Mint.HTTP) do
     end
 
     @impl true
+    def cancel(%{payload: %{response: {:error, _reason}}}), do: :ok
+
     def cancel(stream) do
       %{
         channel: %{adapter_payload: %{conn_pid: conn_pid}},

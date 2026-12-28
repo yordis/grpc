@@ -123,6 +123,7 @@ defmodule GRPC.Stub do
   require Logger
 
   alias GRPC.Channel
+  alias GRPC.Client.CancelHandle
   alias GRPC.Client.Connection
 
   @default_timeout 10_000
@@ -890,9 +891,27 @@ defmodule GRPC.Stub do
       opts = if headers?, do: Keyword.put(opts, :return_headers, true), else: opts
 
       with :ok <- GRPC.Client.Stream.check_message_length(message) do
-        s
-        |> channel.adapter.send_request(message, opts)
-        |> recv(opts)
+        sent_stream = channel.adapter.send_request(s, message, opts)
+
+        case opts[:cancel] do
+          nil ->
+            recv(sent_stream, opts)
+
+          %CancelHandle{} = handle ->
+            CancelHandle.register(handle, sent_stream)
+
+            try do
+              result = recv(sent_stream, opts)
+
+              if CancelHandle.canceled?(handle) do
+                {:error, @canceled_error}
+              else
+                result
+              end
+            after
+              CancelHandle.unregister(handle)
+            end
+        end
       end
     end
 
@@ -951,10 +970,20 @@ defmodule GRPC.Stub do
   end
 
   @doc """
-  Cancel a stream in a streaming client.
+  Create a handle to cancel an in-flight unary call from any process.
 
-  After that, callings to `recv/2` will return a CANCEL error.
+  Pass the handle as the call's `:cancel` option. A handle is for one call.
   """
+  @spec new_cancel_handle() :: CancelHandle.t()
+  def new_cancel_handle, do: CancelHandle.new()
+
+  @doc """
+  Cancel a client stream or the unary call associated with a cancellation handle.
+
+  After cancelling a stream, calls to `recv/2` return a CANCEL error.
+  """
+  def cancel(%CancelHandle{} = handle), do: CancelHandle.cancel(handle)
+
   def cancel(%{channel: channel} = stream) do
     release_stream_lease(stream)
 
@@ -1166,6 +1195,7 @@ defmodule GRPC.Stub do
   end
 
   @valid_req_opts [
+    :cancel,
     :timeout,
     :deadline,
     :compressor,

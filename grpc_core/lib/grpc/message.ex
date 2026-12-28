@@ -100,7 +100,7 @@ defmodule GRPC.Message do
       {<<1, 2, 3, 4, 5, 6, 7, 8>>, <<>>}
   """
   def from_data(data) do
-    check_length!(data)
+    check_length!(data, max_message_length())
 
     <<_flag::unsigned-integer-size(8), length::big-32, message::bytes-size(length), rest::binary>> =
       data
@@ -111,13 +111,16 @@ defmodule GRPC.Message do
   @doc """
   Transform gRPC body into Protobuf data with compression.
 
+  The stream may set `:max_message_length` to override the application receive
+  limit for this message.
+
   ## Examples
 
       iex> GRPC.Message.from_data(%{compressor: nil}, <<0, 0, 0, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8>>)
       {:ok, <<1, 2, 3, 4, 5, 6, 7, 8>>, <<>>}
   """
   def from_data(%{compressor: _} = stream, data) do
-    case check_length(data) do
+    case check_length(data, Map.get(stream, :max_message_length)) do
       :ok -> decode_data(stream, data)
       {:error, _} = error -> error
     end
@@ -183,8 +186,8 @@ defmodule GRPC.Message do
   end
 
   # The length prefix is checked before the message is sliced out of the buffer.
-  defp check_length(<<_flag::8, length::big-32, _::binary>>) do
-    max_length = max_message_length()
+  defp check_length(<<_flag::8, length::big-32, _::binary>>, max_length) do
+    max_length = max_length || max_message_length()
 
     if length > max_length do
       {:error,
@@ -198,10 +201,10 @@ defmodule GRPC.Message do
     end
   end
 
-  defp check_length(_data), do: :ok
+  defp check_length(_data, _max_length), do: :ok
 
-  defp check_length!(data) do
-    case check_length(data) do
+  defp check_length!(data, max_length) do
+    case check_length(data, max_length) do
       :ok -> :ok
       {:error, error} -> raise error
     end
@@ -247,6 +250,9 @@ defmodule GRPC.Message do
   @doc """
   Get message data from data buffer.
 
+  Pass `max_message_length: bytes` to `get_message/3` to override the
+  application receive limit for this message.
+
   ## Examples
 
       iex> GRPC.Message.get_message(<<0, 0, 0, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0>>)
@@ -257,7 +263,7 @@ defmodule GRPC.Message do
       false
   """
   def get_message(data) do
-    check_length!(data)
+    check_length!(data, max_message_length())
     take_message(data)
   end
 
@@ -275,8 +281,8 @@ defmodule GRPC.Message do
     false
   end
 
-  def get_message(data, compressor) do
-    check_length!(data)
+  def get_message(data, compressor, opts \\ []) do
+    check_length!(data, opts[:max_message_length])
     take_message(data, compressor)
   end
 

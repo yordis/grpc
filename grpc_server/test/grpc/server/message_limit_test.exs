@@ -28,6 +28,7 @@ defmodule GRPC.Server.MessageLimitTest do
   setup do
     Application.put_env(:grpc, :max_message_length, @limit)
     on_exit(fn -> Application.delete_env(:grpc, :max_message_length) end)
+    on_exit(fn -> Application.delete_env(:grpc, :max_send_message_length) end)
   end
 
   describe "sending" do
@@ -52,6 +53,49 @@ defmodule GRPC.Server.MessageLimitTest do
 
       run_server(HelloServer, fn port ->
         assert {"0", _} = say_hello(port, "reply:#{size}")
+      end)
+    end
+  end
+
+  describe "independent receive and send limits" do
+    test "native gRPC replies can exceed a lower receive limit" do
+      Application.put_env(:grpc, :max_message_length, 200)
+
+      run_server(HelloServer, fn port ->
+        assert {"8", message} = say_hello(port, String.duplicate("x", 300))
+        assert message =~ "Received message is too large"
+        assert {"0", _} = say_hello(port, "reply:300")
+      end)
+    end
+
+    test "gRPC-Web replies can exceed a lower receive limit" do
+      Application.put_env(:grpc, :max_message_length, 200)
+
+      run_server(HelloServer, fn port ->
+        rejected = grpc_web_say_hello(port, String.duplicate("x", 300))
+        assert grpc_web_status(rejected) == "8"
+
+        accepted = grpc_web_say_hello(port, "reply:300")
+        assert grpc_web_status(accepted) == "0"
+        assert accepted =~ String.duplicate("r", 300)
+      end)
+    end
+
+    test "native gRPC rejects a reply above the separate send limit" do
+      Application.put_env(:grpc, :max_send_message_length, 200)
+
+      run_server(HelloServer, fn port ->
+        assert {"8", message} = say_hello(port, "reply:300")
+        assert message =~ "the limit is 200 bytes"
+      end)
+    end
+
+    test "gRPC-Web rejects a reply above the separate send limit" do
+      Application.put_env(:grpc, :max_send_message_length, 200)
+
+      run_server(HelloServer, fn port ->
+        reply = grpc_web_say_hello(port, "reply:300")
+        assert grpc_web_status(reply) == "8"
       end)
     end
   end
@@ -112,6 +156,40 @@ defmodule GRPC.Server.MessageLimitTest do
     result = collect_status(conn, ref)
     :gun.close(conn)
     result
+  end
+
+  defp grpc_web_say_hello(port, name) do
+    body = grpc_frame(Protobuf.encode(%Helloworld.HelloRequest{name: name}))
+    {:ok, conn} = :gun.open(~c"localhost", port, %{protocols: [:http]})
+
+    try do
+      {:ok, :http} = :gun.await_up(conn, 5_000)
+
+      ref =
+        :gun.post(
+          conn,
+          "/helloworld.Greeter/SayHello",
+          [{"content-type", "application/grpc-web+proto"}],
+          body
+        )
+
+      assert {:response, :nofin, 200, _headers} = :gun.await(conn, ref, 5_000)
+      assert {:ok, reply} = :gun.await_body(conn, ref, 5_000)
+      reply
+    after
+      :gun.close(conn)
+    end
+  end
+
+  defp grpc_web_status(reply) do
+    case :binary.match(reply, "grpc-status: ") do
+      {offset, length} ->
+        rest = binary_part(reply, offset + length, byte_size(reply) - offset - length)
+        rest |> :binary.split("\r\n") |> hd()
+
+      :nomatch ->
+        flunk("missing gRPC-Web status trailer")
+    end
   end
 
   defp grpc_frame(proto), do: <<0::8, byte_size(proto)::32, proto::binary>>

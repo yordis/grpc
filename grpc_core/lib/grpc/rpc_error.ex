@@ -51,7 +51,19 @@ defmodule GRPC.RPCError do
   See `GRPC.Status` for more details on possible statuses.
   """
 
-  defexception [:status, :message, :details]
+  @typedoc """
+  `:headers` and `:trailers` hold decoded response metadata from a failed client call.
+  They are `nil` when the server sent none.
+  """
+  @type t :: %__MODULE__{
+          status: non_neg_integer() | nil,
+          message: String.t() | nil,
+          details: list() | nil,
+          headers: %{optional(String.t()) => String.t()} | nil,
+          trailers: %{optional(String.t()) => String.t()} | nil
+        }
+
+  defexception [:status, :message, :details, :headers, :trailers]
 
   defguard is_rpc_error(e, status) when is_struct(e, __MODULE__) and e.status == status
 

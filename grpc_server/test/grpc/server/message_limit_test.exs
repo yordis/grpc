@@ -32,7 +32,9 @@ defmodule GRPC.Server.MessageLimitTest do
   end
 
   describe "sending" do
-    test "a reply over the limit fails with RESOURCE_EXHAUSTED and states the limit" do
+    test "a reply over the send limit fails with RESOURCE_EXHAUSTED and states the limit" do
+      Application.put_env(:grpc, :max_send_message_length, @limit)
+
       run_server(HelloServer, fn port ->
         assert {"8", message} = say_hello(port, "reply:#{@limit + 100}")
         assert message =~ "too large"
@@ -40,7 +42,9 @@ defmodule GRPC.Server.MessageLimitTest do
       end)
     end
 
-    test "a reply under the limit succeeds" do
+    test "a reply under the send limit succeeds" do
+      Application.put_env(:grpc, :max_send_message_length, @limit)
+
       run_server(HelloServer, fn port ->
         assert {"0", _} = say_hello(port, "reply:#{@limit - 100}")
       end)

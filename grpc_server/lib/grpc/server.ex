@@ -409,11 +409,16 @@ defmodule GRPC.Server do
     RPCError.exception(:internal, prefix <> reason)
   end
 
-  # `:max_message_length` bounds one message in either direction; see
-  # `GRPC.Message.max_message_length/0`. The Cowboy handler reads it from here too.
+  # The limit for one message the server receives.
   @doc false
   def max_message_length do
     Application.get_env(:grpc, :max_message_length, Bitwise.bsl(1, 31))
+  end
+
+  # The limit for one message the server sends.
+  @doc false
+  def max_send_message_length do
+    Application.get_env(:grpc, :max_send_message_length, Bitwise.bsl(1, 31))
   end
 
   defp check_message_length!(message) do

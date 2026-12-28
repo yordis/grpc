@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Behavior Changes
+
+  * Server `:max_message_length` now limits received messages only. Outbound
+    gRPC and gRPC-Web replies use the independent `:max_send_message_length`,
+    which defaults to 2 GiB. Set the new option when replies need a lower cap.
+
 ## v1.2.0 - 2026-12-26
 
 ### Behavior Changes

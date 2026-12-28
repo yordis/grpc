@@ -51,6 +51,31 @@ defmodule GRPC.MessageLimitTest do
       assert byte_size(message) == @limit
     end
 
+    test "a stream-specific limit can be stricter than the application limit" do
+      assert {:ok, _, <<>>} = GRPC.Message.from_data(%{compressor: nil}, frame(200))
+
+      assert {:error, %RPCError{status: 8, message: message}} =
+               GRPC.Message.from_data(
+                 %{compressor: nil, max_message_length: 100},
+                 frame(200)
+               )
+
+      assert message == "Received message is too large (200 bytes, the limit is 100 bytes)"
+    end
+
+    test "a stream-specific limit can be higher than the application limit" do
+      assert {:error, %RPCError{status: 8}} =
+               GRPC.Message.from_data(%{compressor: nil}, frame(@limit + 1))
+
+      assert {:ok, message, <<>>} =
+               GRPC.Message.from_data(
+                 %{compressor: nil, max_message_length: @limit + 1},
+                 frame(@limit + 1)
+               )
+
+      assert byte_size(message) == @limit + 1
+    end
+
     test "applies to a compressed message by its length on the wire" do
       body = frame(@limit + 1, 1)
 
@@ -72,7 +97,7 @@ defmodule GRPC.MessageLimitTest do
     end
   end
 
-  describe "get_message/1,2" do
+  describe "get_message/1,2,3" do
     test "raise RESOURCE_EXHAUSTED once the prefix is over the limit, before the body arrives" do
       partial = <<0, @limit + 1::32, "only a part of the body">>
 
@@ -100,6 +125,33 @@ defmodule GRPC.MessageLimitTest do
       assert GRPC.Message.get_message(partial) == false
       assert GRPC.Message.get_message(partial, nil) == partial
       assert GRPC.Message.get_message(<<0, 0>>) == false
+    end
+
+    test "an explicit limit can reject a streamed frame below the application cap" do
+      body = frame(200)
+      assert {{0, _message}, <<>>} = GRPC.Message.get_message(body, nil)
+
+      error =
+        assert_raise RPCError, fn ->
+          apply(GRPC.Message, :get_message, [body, nil, [max_message_length: 100]])
+        end
+
+      assert error.status == 8
+      assert error.message == "Received message is too large (200 bytes, the limit is 100 bytes)"
+    end
+
+    test "an explicit limit can allow a streamed frame above the application cap" do
+      body = frame(@limit + 1)
+      assert_raise RPCError, fn -> GRPC.Message.get_message(body, nil) end
+
+      assert {{0, message}, <<>>} =
+               apply(GRPC.Message, :get_message, [
+                 body,
+                 nil,
+                 [max_message_length: @limit + 1]
+               ])
+
+      assert byte_size(message) == @limit + 1
     end
   end
 end

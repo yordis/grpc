@@ -99,7 +99,8 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
         compressor: compressor,
         is_preflight?: preflight?(req),
         access_mode: access_mode,
-        deadline: deadline
+        deadline: deadline,
+        timeout_ms: stream_timeout_ms(access_mode, timeout_ms)
       }
 
       server_rpc_pid = :proc_lib.spawn_link(__MODULE__, :call_rpc, [server, route, stream])
@@ -146,6 +147,10 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
         {:ok, req, state}
     end
   end
+
+  defp stream_timeout_ms(:grpc, timeout_ms), do: timeout_ms
+  defp stream_timeout_ms(:grpcweb, timeout_ms), do: timeout_ms
+  defp stream_timeout_ms(_access_mode, _timeout_ms), do: nil
 
   defp response_headers(%{access_mode: :grpcweb, codec: codec} = stream)
        when codec != GRPC.Codec.WebText do

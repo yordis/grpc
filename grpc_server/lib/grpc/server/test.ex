@@ -129,6 +129,8 @@ defmodule GRPC.Server.Test do
       cert: Keyword.get(opts, :cert, :undefined)
     }
 
+    timeout_ms = timeout_ms(opts, headers)
+
     %Stream{
       server: server,
       endpoint: Keyword.get(opts, :endpoint),
@@ -144,7 +146,8 @@ defmodule GRPC.Server.Test do
       http_method: Keyword.get(opts, :http_method, :post),
       http_request_headers: headers,
       local: Keyword.get(opts, :local),
-      deadline: deadline(opts, headers),
+      deadline: deadline(timeout_ms),
+      timeout_ms: timeout_ms,
       adapter: Adapter,
       payload: payload
     }
@@ -245,23 +248,23 @@ defmodule GRPC.Server.Test do
     Map.new(headers, fn {name, value} -> {name |> to_string() |> String.downcase(), value} end)
   end
 
-  defp deadline(opts, headers) do
-    timeout =
-      case Keyword.fetch(opts, :timeout) do
-        {:ok, timeout} ->
-          timeout
+  defp deadline(nil), do: nil
+  defp deadline(timeout_ms), do: System.monotonic_time(:millisecond) + timeout_ms
 
-        :error ->
-          case headers do
-            %{"grpc-timeout" => value} when is_binary(value) ->
-              GRPC.Transport.Utils.decode_timeout(value)
+  defp timeout_ms(opts, headers) do
+    case Keyword.fetch(opts, :timeout) do
+      {:ok, timeout} ->
+        timeout
 
-            _ ->
-              nil
-          end
-      end
+      :error ->
+        case headers do
+          %{"grpc-timeout" => value} when is_binary(value) ->
+            GRPC.Transport.Utils.decode_timeout(value)
 
-    timeout && System.monotonic_time(:millisecond) + timeout
+          _ ->
+            nil
+        end
+    end
   end
 
   defp request_id do

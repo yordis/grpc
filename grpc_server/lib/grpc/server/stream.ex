@@ -17,6 +17,8 @@ defmodule GRPC.Server.Stream do
     * `:local`             - local data initialized by user
     * `:deadline`          - absolute monotonic-time (ms) by which the inbound request
       must complete, or `nil` when the caller set no deadline
+    * `:timeout_ms`        - the timeout sent by a gRPC or gRPC-Web caller, in milliseconds,
+      or `nil` when none was sent
   """
 
   defstruct server: nil,
@@ -34,6 +36,7 @@ defmodule GRPC.Server.Stream do
             local: nil,
             access_mode: :grpc,
             deadline: nil,
+            timeout_ms: nil,
             compressor: nil,
             is_preflight?: false,
             http_method: :post,
@@ -91,4 +94,12 @@ defmodule GRPC.Server.Stream do
 
   def remaining_ms(%__MODULE__{deadline: deadline}),
     do: max(deadline - System.monotonic_time(:millisecond), 0)
+
+  @doc """
+  The timeout the caller sent with `grpc-timeout`, in milliseconds.
+
+  Returns `nil` when no timeout was sent. Supported for gRPC and gRPC-Web.
+  Unlike `remaining_ms/1`, this value does not decrease as the call runs.
+  """
+  def timeout_ms(%__MODULE__{timeout_ms: timeout_ms}), do: timeout_ms
 end

@@ -7,7 +7,7 @@ says which limit it hit.
 | Option | Where to set it | Default | Applies to |
 |--------|-----------------|---------|------------|
 | `:max_message_length` | `config :grpc, max_message_length: bytes` | 2 GiB (`2_147_483_648`) | One message, sent or received |
-| `:max_body_size` | `GRPC.Server.Supervisor` option | 4 MiB (`4_194_304`) | The whole request body of one call |
+| `:max_body_size` | `GRPC.Server.Supervisor` option | 4 MiB for unary/server-streaming; no aggregate cap for client/bidirectional streaming | The whole request body when a cap applies |
 | `:max_decompressed_message_length` | `config :grpc, max_decompressed_message_length: bytes` | 4 MiB | One message after gzip decompression |
 
 ## `:max_message_length`
@@ -37,8 +37,11 @@ the same limit to both. Compressed messages count by their size on the wire.
 
 ## `:max_body_size`
 
-`:max_body_size` caps the whole request body, so on a request stream it limits the
-total of all messages. Set it on the supervisor:
+Cowboy caps the whole request body of unary and server-streaming calls at 4 MiB
+by default. Client-streaming and bidirectional calls have no default aggregate
+body cap; `:max_message_length` still applies to each message. Set
+`:max_body_size` on the supervisor to cap the total bytes of any request,
+including the sum of messages in a request stream:
 
 ```elixir
 children = [
@@ -46,9 +49,11 @@ children = [
 ]
 ```
 
-A request over it fails with `RESOURCE_EXHAUSTED` and `Request body too large`.
-It has to be at least as large as the biggest request you accept, so raise it
-together with `:max_message_length` for large requests.
+A request over its default or configured aggregate cap fails with
+`RESOURCE_EXHAUSTED` and `Request body too large`. Set `:max_body_size` to
+`:infinity` to remove the aggregate cap. When setting a numeric cap, choose
+one large enough for the request bodies you accept. Raise
+`:max_message_length` separately when an individual message must be larger.
 
 ## Sending very large replies
 

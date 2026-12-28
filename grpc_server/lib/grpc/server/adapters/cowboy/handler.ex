@@ -16,8 +16,8 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
 
   @abort_published :"$grpc_abort_published"
 
-  # 4 MB – matches gRPC-Go's default max receive message size.
-  # Override per-server with the :max_body_size option (bytes).
+  # Default aggregate body limit for requests read as one body. Request streams
+  # use the per-message limit unless :max_body_size is set explicitly.
   @default_max_body_size 4 * 1024 * 1024
   # Cowboy's own default for how much `read_body` collects before it returns.
   @default_read_length 8_000_000
@@ -112,7 +112,7 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
           Process.send_after(self(), {:handling_timeout, self()}, timeout_ms)
         end
 
-      max_body_size = Map.get(opts, :max_body_size) || @default_max_body_size
+      max_body_size = max_body_size(opts, server, route)
 
       state = %State{
         state
@@ -145,6 +145,30 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
         req = send_error_trailers(req, 200, trailers, state)
         {:ok, req, state}
     end
+  end
+
+  defp max_body_size(opts, server, route) do
+    case Map.get(opts, :max_body_size) do
+      nil ->
+        if request_stream?(server, route) do
+          :infinity
+        else
+          @default_max_body_size
+        end
+
+      limit ->
+        limit
+    end
+  end
+
+  defp request_stream?(server, route) do
+    service = server.__meta__(:service)
+    service_name = service.__meta__(:name)
+
+    Enum.any?(service.__rpc_calls__(), fn {name, _, _, _} = rpc ->
+      "/#{service_name}/#{name}" == route and
+        GRPC.Service.grpc_type(rpc) in [:client_stream, :bidirectional_stream]
+    end)
   end
 
   defp response_headers(%{access_mode: :grpcweb, codec: codec} = stream)
@@ -890,7 +914,7 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
   defp track_body_bytes(state, body) do
     total = state.body_bytes_read + byte_size(body)
 
-    if total > state.max_body_size do
+    if body_too_large?(total, state.max_body_size) do
       {:too_large, total}
     else
       case scan_frames(state, body) do
@@ -899,6 +923,9 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
       end
     end
   end
+
+  defp body_too_large?(_size, :infinity), do: false
+  defp body_too_large?(size, limit), do: size > limit
 
   # Only gRPC bodies are framed; transcoded JSON and gRPC-web text are not.
   defp scan_frames(%{access_mode: :grpc} = state, data), do: do_scan_frames(state, data)
@@ -985,7 +1012,9 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
   defp check_body_chunk(chunks, data, size, %{max_bytes: max_bytes, check_prefix?: check?}) do
     new_size = size + byte_size(data)
 
-    if new_size > max_bytes, do: throw({:body_too_large, new_size})
+    if body_too_large?(new_size, max_bytes) do
+      throw({:body_too_large, new_size})
+    end
 
     if check? and size < 5 and new_size >= 5 do
       <<_flag::8, length::32, _::binary>> = IO.iodata_to_binary([chunks, data])

@@ -283,6 +283,12 @@ A TLS configuration can be defined by assigning a `%GRPC.Credential{}` struct, t
   }
 ```
 
+The Cowboy server limits the total body of unary and server-streaming requests to
+4 MiB by default. Client-streaming and bidirectional requests have no default
+aggregate body limit, while each gRPC message remains subject to
+`:max_message_length`. Set `:max_body_size` in the server supervisor options to
+apply an aggregate limit to every request, including request streams.
+
 # Client Usage
 
 This section demonstrates how to establish client connections and perform RPC calls using the Elixir gRPC client.

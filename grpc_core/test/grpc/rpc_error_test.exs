@@ -128,6 +128,24 @@ defmodule GRPC.RPCErrorTest do
     end
   end
 
+  describe "response metadata" do
+    test "preserves headers and trailers on an RPC error" do
+      headers = %{"x-response-header" => "header-value"}
+      trailers = %{"x-response-trailer" => "trailer-value"}
+
+      error =
+        struct(RPCError,
+          status: Status.unavailable(),
+          headers: headers,
+          trailers: trailers
+        )
+
+      assert error.status == Status.unavailable()
+      assert Map.get(error, :headers) == headers
+      assert Map.get(error, :trailers) == trailers
+    end
+  end
+
   describe "exception/2" do
     test "creates RPC error with atom status and message" do
       error = GRPC.RPCError.exception(:invalid_argument, "Custom message")

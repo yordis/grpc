@@ -33,20 +33,38 @@ pinned_sha256() {
 expected="$(pinned_sha256 "$version-$os-$arch")"
 [ -n "$expected" ] || { echo "fetch-runner: no pinned sha256 for $version on $os-$arch; add one to pinned_sha256" >&2; exit 1; }
 
+pinned_binary_sha256() {
+  case "$1" in
+    v1.0.9-Darwin-arm64) echo 3a7ab245bd217ca116951b9250b88f80ce26da069c9275c3c8b3135cd5a43c64 ;;
+    v1.0.9-Darwin-x86_64) echo 33be50b6291b8d112c7ca5843c12587334454dd2a72295dbe4b9491955a24004 ;;
+    v1.0.9-Linux-aarch64) echo c389b540639de0b8251c11094f05cf02f2e9a1345cb62d0bfddf9b48222a01c8 ;;
+    v1.0.9-Linux-x86_64) echo f5c6e968538ff5f2860e1e7038076690a86a80a9e903e96f47907612a1d22894 ;;
+  esac
+}
+expected_binary="$(pinned_binary_sha256 "$version-$os-$arch")"
+[ -n "$expected_binary" ] || { echo "fetch-runner: no pinned binary sha256 for $version on $os-$arch" >&2; exit 1; }
+
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{ print $1 }'
+  else
+    shasum -a 256 "$1" | awk '{ print $1 }'
+  fi
+}
+
 if [ -x "$dest/connectconformance" ] && [ "$(cat "$dest/VERSION" 2>/dev/null)" = "$version" ]; then
-  echo "$dest/connectconformance ($version) already present"
-  exit 0
+  if [ "$(sha256_file "$dest/connectconformance")" = "$expected_binary" ]; then
+    echo "$dest/connectconformance ($version) already present"
+    exit 0
+  fi
+  rm -f "$dest/connectconformance" "$dest/VERSION"
 fi
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/connectconformance.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 curl -fsSL -o "$tmp/$asset" "$base/$asset"
 
-if command -v sha256sum >/dev/null 2>&1; then
-  actual="$(sha256sum "$tmp/$asset" | awk '{ print $1 }')"
-else
-  actual="$(shasum -a 256 "$tmp/$asset" | awk '{ print $1 }')"
-fi
+actual="$(sha256_file "$tmp/$asset")"
 if [ "$expected" != "$actual" ]; then
   echo "fetch-runner: CHECKSUM MISMATCH for $asset" >&2
   echo "  expected: $expected" >&2
@@ -58,6 +76,10 @@ mkdir -p "$dest"
 tar -xzf "$tmp/$asset" -C "$tmp"
 bin="$(find "$tmp" -name connectconformance -type f | head -n 1)"
 [ -n "$bin" ] || { echo "fetch-runner: connectconformance not found in archive" >&2; exit 1; }
+if [ "$(sha256_file "$bin")" != "$expected_binary" ]; then
+  echo "fetch-runner: BINARY CHECKSUM MISMATCH for $asset" >&2
+  exit 1
+fi
 install -m 755 "$bin" "$dest/connectconformance"
 echo "$version" > "$dest/VERSION"
 echo "installed $dest/connectconformance ($version, sha256 matches pin)"

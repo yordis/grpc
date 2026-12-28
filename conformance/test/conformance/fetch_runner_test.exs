@@ -36,7 +36,8 @@ defmodule Conformance.FetchRunnerTest do
     System.cmd("sh", [runner],
       env: [
         {"PATH", mock_bin <> ":" <> System.get_env("PATH", "")},
-        {"FETCH_RUNNER_CAPTURE", capture}
+        {"FETCH_RUNNER_CAPTURE", capture},
+        {"TMPDIR", dir}
       ],
       stderr_to_stdout: true
     )

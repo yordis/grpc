@@ -62,8 +62,7 @@ jobs:
             v1-conformance-mix-${{
             hashFiles('conformance/mix.lock', 'conformance/mix.exs',
             'grpc/mix.exs', 'grpc_server/mix.exs', 'grpc_core/mix.exs') }}
-      - name: Fetch conformance runner
-        run: conformance/bin/fetch-runner
+      - uses: ./.github/actions/conformance-tools
       - name: Run conformance suite
         env:
           CLIENT_ADAPTER: ${{ matrix.adapter }}
@@ -71,7 +70,11 @@ jobs:
           CONFORMANCE_CAPTURE_DIR: ${{ github.workspace }}/conformance/logs/capture
         run: |
           mkdir -p logs
-          ./run.sh ${{ matrix.config }} 2>&1 | tee logs/${{ matrix.log }}.log
+          runner_args=()
+          if [[ "${{ matrix.config }}" == "config/full.yaml" ]]; then
+            runner_args=(--max-servers 1 --parallel 8)
+          fi
+          ./run.sh "$CONNECTCONFORMANCE_RUNNER" "${{ matrix.config }}" "${runner_args[@]}" 2>&1 | tee logs/${{ matrix.log }}.log
         shell: bash
         working-directory: ./conformance
       - name: Upload runner logs

@@ -57,7 +57,8 @@ defmodule GRPC.Stub do
       {:ok, reply, %{headers: headers, trailers: trailers}} =
         Greeter.Stub.say_hello(channel, request, return_headers: true)
 
-  On failure it returns `{:error, %GRPC.RPCError{}}`.
+  On failure it returns `{:error, %GRPC.RPCError{}}`. To also get the response
+  metadata of a failed call, see `GRPC.Client.ErrorMetadata`.
 
   ### Server streaming: `rpc :ListReplies, Request, stream(Reply)`
 
@@ -97,15 +98,33 @@ defmodule GRPC.Stub do
   ### Call options
 
   Every generated function takes these options. For streaming requests, pass them
-  to the generated function; `recv/2` also accepts `:timeout`, `:deadline` and
-  `:return_headers`.
+  to the generated function; `recv/2` also accepts `:timeout`, `:deadline`,
+  `:return_headers` and `:return_error_metadata`.
 
     * `:timeout` - request timeout in milliseconds. The default is 10 seconds for
       unary calls and `:infinity` when the request or the reply is streaming.
     * `:deadline` - an absolute time (a `DateTime`). It overrides `:timeout`.
     * `:metadata` - a map of custom request metadata.
     * `:return_headers` - when `true`, the result carries the response headers and
-      trailers, as shown above. Default is `false`.
+      trailers, as shown above. Each map stores the last value for a name.
+      With `:lists`, each name maps to a list, even if it occurs once. Repeated
+      custom metadata values retain their wire order. This also applies to error
+      metadata. Default is `false`.
+    * `:return_error_metadata` - with `:return_headers` set to `true` or `:lists`, a failed call also
+      returns its metadata. See `GRPC.Client.ErrorMetadata`. Default is `false`.
+    * `:on_request` - for unary and server-streaming calls, a function called
+      after dispatch and before waiting for the reply. It receives a zero-arity
+      function that cancels this attempt. You can pass it to another process:
+
+          owner = self()
+          Task.async(fn ->
+            Greeter.Stub.say_hello(channel, request,
+              on_request: fn cancel -> send(owner, {:cancel, cancel}) end
+            )
+          end)
+
+      Calling `cancel.()` returns `:ok`. The call or reply stream reports
+      `CANCELLED` if cancellation wins the race with delivery.
     * `:compressor` - the compressor for this call. It overrides the one set in `connect/2`.
     * `:accepted_compressors` - the compressors you accept in the reply, as a list.
     * `:codec` - the codec for this call. It overrides the one set in `connect/2`.
@@ -358,8 +377,9 @@ defmodule GRPC.Stub do
     #{details}
     ## Options
 
-    `:timeout`, `:deadline`, `:metadata`, `:return_headers`, `:compressor`,
-    `:accepted_compressors` and `:codec`. See "Generated functions" in `GRPC.Stub`.
+    `:timeout`, `:deadline`, `:metadata`, `:return_headers`, `:return_error_metadata`,
+    `:compressor`, `:accepted_compressors` and `:codec`. Unary and server-streaming calls
+    also take `:on_request`. See "Generated functions" in `GRPC.Stub`.
     """
   end
 
@@ -500,6 +520,12 @@ defmodule GRPC.Stub do
       else
         parse_req_opts([{:timeout, @default_timeout} | opts])
       end
+
+    if Keyword.has_key?(opts, :on_request) and
+         (req_stream or not is_function(opts[:on_request], 1)) do
+      raise ArgumentError,
+            ":on_request expects a unary function on a unary or server-streaming RPC"
+    end
 
     with {:ok, method} <- Keyword.fetch(opts, :http_method) do
       validate_http_method!(method, channel.protocol, req_stream || response_stream, rpc_options)
@@ -939,15 +965,21 @@ defmodule GRPC.Stub do
     # Ask the adapter for headers only if the caller or an interceptor wants them.
     headers? = caller_asked? or Enum.any?(channel.interceptors, &return_headers?/1)
 
+    # Headers forced for an interceptor must not turn on the caller's error metadata.
+    opts = if caller_asked?, do: opts, else: Keyword.delete(opts, :return_error_metadata)
+
     last = fn %{codec: codec, compressor: compressor} = s, _ ->
       message = codec.encode(request)
       opts = Keyword.put(opts, :compressor, compressor)
-      opts = if headers?, do: Keyword.put(opts, :return_headers, true), else: opts
+      opts = if headers?, do: force_return_headers(opts), else: opts
 
       with :ok <- GRPC.Client.Stream.check_message_length(message) do
+        {callback, opts} = Keyword.pop(opts, :on_request)
+
         s
         |> channel.adapter.send_request(message, opts)
         |> register_cancel(opts[:cancel])
+        |> notify_request(callback)
         |> recv(opts)
       end
     end
@@ -968,13 +1000,41 @@ defmodule GRPC.Stub do
     opts =
       if recv_interceptors(channel) == [],
         do: opts,
-        else: Keyword.put(opts, :return_headers, true)
+        else: force_return_headers(opts)
 
     last = fn s, _ ->
       channel.adapter.send_headers(s, opts)
     end
 
     run_interceptors(channel, last).(stream, req)
+  end
+
+  defp notify_request(stream, nil), do: stream
+
+  defp notify_request(stream, callback) do
+    flag = :atomics.new(1, [])
+
+    stream =
+      %{stream | cancel_flag: flag}
+      |> GRPC.Client.Stream.put_payload(:__on_request__, true)
+
+    cancel = fn ->
+      if :atomics.compare_exchange(flag, 1, 0, 1) == :ok do
+        stream.channel.adapter.cancel(stream)
+      end
+
+      :ok
+    end
+
+    try do
+      callback.(cancel)
+      stream
+    catch
+      kind, reason ->
+        cancel.()
+        unregister_cancel(stream_cancel_handle(stream))
+        :erlang.raise(kind, reason, __STACKTRACE__)
+    end
   end
 
   @doc """
@@ -1119,7 +1179,7 @@ defmodule GRPC.Stub do
 
     opts =
       if recv_interceptors != [] and is_list(opts),
-        do: Keyword.put(opts, :return_headers, true),
+        do: force_return_headers(opts),
         else: opts
 
     try do
@@ -1145,6 +1205,17 @@ defmodule GRPC.Stub do
           end)
           |> strip_headers(streaming_response?(stream), caller_opts)
         end
+    end
+  end
+
+  # Error metadata needs the caller's own `return_headers`, not a forced one.
+  defp force_return_headers(opts) do
+    if opts[:return_headers] do
+      opts
+    else
+      opts
+      |> Keyword.delete(:return_error_metadata)
+      |> Keyword.put(:return_headers, true)
     end
   end
 
@@ -1210,7 +1281,20 @@ defmodule GRPC.Stub do
 
   defp streaming_response?(_), do: false
 
-  defp handle_recv_result(result, stream) do
+  defp handle_recv_result(result, %{grpc_type: type, cancel_flag: flag} = stream)
+       when type in [:unary, :server_stream] and not is_nil(flag) do
+    if :atomics.get(flag, 1) == 1 do
+      finish(stream_lease_handle(stream), stream_cancel_handle(stream))
+      GRPC.Client.Telemetry.mark_rpc_failure(:after_dispatch, :cancelled)
+      {:error, @canceled_error}
+    else
+      finish_recv(result, stream)
+    end
+  end
+
+  defp handle_recv_result(result, stream), do: finish_recv(result, stream)
+
+  defp finish_recv(result, stream) do
     handle = stream_lease_handle(stream)
     cancel_handle = stream_cancel_handle(stream)
 
@@ -1268,8 +1352,14 @@ defmodule GRPC.Stub do
           end
         end,
         fn finished ->
-          :atomics.put(finished, 1, 1)
-          {[], finished}
+          if :atomics.get(finished, 1) == 0 and reset_on_halt? and
+               canceled?(stream, cancel_handle) do
+            :atomics.put(finished, 1, 1)
+            {[{:error, @canceled_error}], finished}
+          else
+            :atomics.put(finished, 1, 1)
+            {[], finished}
+          end
         end,
         fn finished ->
           if reset_on_halt? and :atomics.get(finished, 1) == 0,
@@ -1327,6 +1417,8 @@ defmodule GRPC.Stub do
     :metadata,
     :codec,
     :return_headers,
+    :return_error_metadata,
+    :on_request,
     :http_method,
     :max_receive_message_length,
     :cancel

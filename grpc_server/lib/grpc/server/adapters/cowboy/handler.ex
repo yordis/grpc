@@ -27,6 +27,36 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
   @default_read_length 8_000_000
   @max_receive_timeout 4_294_967_295
 
+  defmodule State do
+    @moduledoc false
+
+    # Cowboy also passes the original route options to terminate/3 if init/2 crashes.
+    @enforce_keys [:endpoint, :server, :route, :opts]
+    defstruct [
+      :endpoint,
+      :server,
+      :route,
+      :opts,
+      :pid,
+      :stream,
+      :started_at,
+      :handling_timer,
+      :pending_reader,
+      :access_mode,
+      :codec,
+      :compressor,
+      :exception_log_filter,
+      :max_body_size,
+      custom_resp_headers?: false,
+      reply_done?: false,
+      resp_trailers: %{},
+      body_bytes_read: 0,
+      # Payload bytes left in this frame and the partial five-byte prefix of the next.
+      frame_remaining: 0,
+      frame_prefix: <<>>
+    ]
+  end
+
   @doc """
   This function is meant to be called whenever a new request arrives to an existing connection.
   This handler works mainly with two linked processes.
@@ -36,17 +66,18 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
   which is the point where we call the functions implemented by users (aka the modules who use
   the `GRPC.Server` macro)
   """
-  def init(req, {endpoint, {_name, server}, route, opts} = state) do
+  def init(req, %State{endpoint: endpoint, server: server, route: route, opts: opts} = state) do
     http_method = extract_http_method(req)
     exception_log_filter = extract_exception_log_filter_opt(opts)
 
-    with {:ok, access_mode, sub_type, content_type} <-
+    with {:ok, access_mode, sub_type, content_type, known_content_type?} <-
            find_content_type_subtype(req, server, opts),
+         :ok <- check_content_type(access_mode, known_content_type?),
          {:ok, codec} <- find_codec(sub_type, content_type, server),
          :ok <- validate_connect_timeout(access_mode, :cowboy_req.headers(req)),
          :ok <- check_connect_get(req, server, route, access_mode),
          :ok <- check_connect_shape(req, server, route, access_mode, opts),
-         {:ok, compressor} <- find_compressor(req, server, access_mode) do
+         {:ok, compressor} <- find_compressor(req, server, access_mode, codec) do
       stream_pid = self()
       started_at = System.monotonic_time()
       http_transcode = access_mode == :http_transcoding
@@ -87,29 +118,19 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
 
       max_body_size = max_body_size(opts, server, route)
 
-      {
-        :cowboy_loop,
-        req,
-        %{
-          pid: server_rpc_pid,
+      state = %State{
+        state
+        | pid: server_rpc_pid,
           stream: stream,
-          endpoint: endpoint,
-          route: route,
           started_at: started_at,
           handling_timer: timer_ref,
-          pending_reader: nil,
           access_mode: access_mode,
-          custom_resp_headers?: false,
           codec: codec,
           exception_log_filter: exception_log_filter,
-          max_body_size: max_body_size,
-          body_bytes_read: 0,
-          # Position in the gRPC framing of the request body: the bytes left in the
-          # current message, and the part of the next 5-byte prefix seen so far.
-          frame_remaining: 0,
-          frame_prefix: <<>>
-        }
+          max_body_size: max_body_size
       }
+
+      {:cowboy_loop, req, state}
     else
       {:error, {:connect, status, headers, error}} ->
         req =
@@ -130,6 +151,17 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
             _ -> ConnectResponse.reply_error(req, 400, %{}, error)
           end
 
+        {:ok, req, state}
+
+      {:error, :unsupported_media_type} ->
+        {:ok, :cowboy_req.reply(415, req), state}
+
+      {:error, {:grpcweb, error, codec}} ->
+        Logger.error(fn -> inspect(error) end)
+        trailers = HTTP2.server_trailers(error.status, error.message)
+        state = %State{state | access_mode: :grpcweb, codec: codec}
+        req = :cowboy_req.set_resp_header("content-type", error_content_type(req, server), req)
+        req = send_error_trailers(req, 200, trailers, state)
         {:ok, req, state}
 
       {:error, error} ->
@@ -230,6 +262,9 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
     end
   end
 
+  defp check_content_type(:grpc, false), do: {:error, :unsupported_media_type}
+  defp check_content_type(_, _), do: :ok
+
   defp find_codec(subtype, content_type, server) do
     if codec = Enum.find(server.__meta__(:codecs), nil, fn c -> c.name() == subtype end) do
       {:ok, codec}
@@ -254,8 +289,11 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
 
     http_method = extract_http_method(req)
 
+    detected = subtype_of(req, content_type, http_method)
+    known_content_type? = detected != {:ok, :unknown, "unknown"}
+
     {:ok, access_mode, subtype} =
-      case subtype_of(req, content_type, http_method) do
+      case detected do
         {:ok, :unknown, "unknown"} ->
           if http_method == :post do
             {:ok, :grpc, "proto"}
@@ -278,7 +316,7 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
 
     cond do
       not connect? ->
-        {:ok, access_mode, subtype, content_type}
+        {:ok, access_mode, subtype, content_type, known_content_type?}
 
       wrong_connect_method?(opts, req, content_type) ->
         {:error,
@@ -297,7 +335,7 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
           )}}
 
       true ->
-        {:ok, access_mode, subtype, content_type}
+        {:ok, access_mode, subtype, content_type, known_content_type?}
     end
   end
 
@@ -443,7 +481,7 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
 
   # Connect names the request compression in `Content-Encoding` for a unary call, and in
   # `Connect-Content-Encoding` for a stream.
-  defp find_compressor(req, server, :connectrpc) do
+  defp find_compressor(req, server, :connectrpc, _codec) do
     encoding =
       if extract_http_method(req) == :get do
         {:ok, params} = GRPC.Server.Connect.parse_get_query(:cowboy_req.qs(req))
@@ -455,7 +493,14 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
     find_connect_compressor(encoding, server)
   end
 
-  defp find_compressor(req, server, _access_mode), do: find_compressor(req, server)
+  defp find_compressor(req, server, :grpcweb, codec) do
+    case find_compressor(req, server) do
+      {:error, error} -> {:error, {:grpcweb, error, codec}}
+      result -> result
+    end
+  end
+
+  defp find_compressor(req, server, _access_mode, _codec), do: find_compressor(req, server)
 
   defp connect_content_encoding(req) do
     header =
@@ -705,7 +750,7 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
 
   def info({:read_full_body, ref, pid}, req, state) do
     limits = %{max_bytes: state.max_body_size, check_prefix?: framed?(state)}
-    {s, body, req} = read_full_body(req, [], 0, state[:handling_timer], limits)
+    {s, body, req} = read_full_body(req, [], 0, state.handling_timer, limits)
     send(pid, {ref, {s, body}})
     {:ok, req, state}
   catch
@@ -724,7 +769,7 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
   end
 
   def info({:read_body, ref, pid}, req, state) do
-    opts = read_length_opt(state, timeout_left_opt(state[:handling_timer]))
+    opts = read_length_opt(state, timeout_left_opt(state.handling_timer))
 
     case async_read_body(req, opts) do
       {:send, {s, body, req}} ->
@@ -848,7 +893,7 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
       if opts[:compress] == false do
         nil
       else
-        state[:compressor]
+        state.compressor
       end
 
     accepted_encodings =
@@ -928,7 +973,7 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
   end
 
   def info({:set_resp_trailers, trailers}, req, state) do
-    {:ok, req, Map.put(state, :resp_trailers, trailers)}
+    {:ok, req, %{state | resp_trailers: trailers}}
   end
 
   def info({:stream_trailers, _trailers}, req, %{access_mode: :connectrpc} = state) do
@@ -937,10 +982,7 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
   end
 
   def info({:stream_trailers, trailers}, req, state) do
-    metadata =
-      state
-      |> Map.get(:resp_trailers, %{})
-      |> GRPC.Transport.HTTP2.encode_metadata()
+    metadata = HTTP2.encode_metadata(state.resp_trailers)
 
     all_trailers = Map.merge(trailers, metadata)
 
@@ -972,7 +1014,7 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
 
     if is_binary(accept_encoding) do
       req = :cowboy_req.set_resp_headers(%{"grpc-encoding" => compressor.name()}, req)
-      {:ok, req, Map.put(state, :compressor, compressor)}
+      {:ok, req, %{state | compressor: compressor}}
     else
       {:ok, req, state}
     end
@@ -1018,7 +1060,7 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
     {:stop, req, state}
   end
 
-  def terminate(reason, req, state = %{pid: _pid}) do
+  def terminate(reason, req, %State{} = state) do
     abort_rpc(state, reason)
     drain_request_body(req, state)
     :ok
@@ -1047,9 +1089,9 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
       ) do
     deadline = System.monotonic_time(:millisecond) + @drain_max_time
 
-    case is_map(state) && Map.get(state, :pending_reader) do
+    case state do
       # Cowboy serves one read at a time, so the one in flight is awaited first.
-      {read_ref, _pid, _ref} ->
+      %{pending_reader: {read_ref, _pid, _ref}} ->
         receive do
           {:request_body, ^read_ref, :fin, _length, _body} ->
             :ok
@@ -1060,7 +1102,7 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
           @drain_quiet_time -> :ok
         end
 
-      _none ->
+      _ ->
         do_drain_request_body(req, 0, deadline)
     end
   end
@@ -1070,14 +1112,15 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
   defp do_drain_request_body(req, drained, deadline) do
     left = deadline - System.monotonic_time(:millisecond)
 
-    if drained > @drain_max_bytes or left <= 0 do
+    if drained >= @drain_max_bytes or left <= 0 do
       :ok
     else
       # The stream handler ignores the period while no data is buffered, so the timeout
       # is what ends the wait. It exits, and the catch below treats that as quiet.
       quiet = min(left, @drain_quiet_time)
+      length = min(64_000, @drain_max_bytes - drained)
 
-      case :cowboy_req.read_body(req, %{length: 64_000, period: quiet, timeout: quiet}) do
+      case :cowboy_req.read_body(req, %{length: length, period: quiet, timeout: quiet}) do
         {:ok, _data, _req} ->
           :ok
 
@@ -1185,7 +1228,7 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
   # Each chunk is also walked for message length prefixes, so a message that claims
   # to be over `:max_message_length` is refused when its prefix arrives.
   defp track_body_bytes(state, body) do
-    total = Map.get(state, :body_bytes_read, 0) + byte_size(body)
+    total = state.body_bytes_read + byte_size(body)
 
     if body_too_large?(total, state.max_body_size) do
       {:too_large, total}
@@ -1354,7 +1397,7 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
   # keeps the event to one per call; it lives in the cowboy request process,
   # which handles this call only.
   defp abort_rpc(state, reason) do
-    case Map.get(state, :pid) do
+    case state.pid do
       pid when is_pid(pid) ->
         if Process.alive?(pid) do
           unless Process.put(@abort_published, true) do
@@ -1497,8 +1540,8 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
   # The call has its reply. Its deadline timer is cancelled, and a timeout message that is
   # already in the mailbox is ignored through the flag.
   defp reply_done(state) do
-    if state[:handling_timer], do: Process.cancel_timer(state.handling_timer)
-    Map.put(state, :reply_done?, true)
+    if state.handling_timer, do: Process.cancel_timer(state.handling_timer)
+    %{state | reply_done?: true}
   end
 
   defp send_error(req, error, %{access_mode: :connectrpc} = state, reason) do
@@ -1508,8 +1551,7 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
 
   defp send_error(req, error, state, reason) do
     trailers =
-      state
-      |> Map.get(:resp_trailers, %{})
+      state.resp_trailers
       |> HTTP2.encode_metadata()
       |> Map.merge(HTTP2.server_trailers(error.status, error.message, error.details))
 
@@ -1587,10 +1629,13 @@ defmodule GRPC.Server.Adapters.Cowboy.Handler do
     #
     # trailers are instead denoted with the "trailer flag"
     # which has the MSB set to 1.
+    trailers_text = Enum.map_join(trailers, fn {k, v} -> "#{k}: #{String.trim(v)}\r\n" end)
+
     {:ok, data, _length} =
-      trailers
-      |> Enum.map_join(fn {k, v} -> "#{k}: #{String.trim(v)}\r\n" end)
-      |> GRPC.Message.to_data(message_flag: @trailers_flag)
+      GRPC.Message.to_data(trailers_text,
+        message_flag: @trailers_flag,
+        max_message_length: byte_size(trailers_text)
+      )
 
     packed =
       if function_exported?(state.codec, :pack_for_channel, 1) do

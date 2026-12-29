@@ -24,11 +24,13 @@ defmodule GRPC.Client.Adapters.Mint.StreamResponseProcess do
 
   use GenServer
 
-  # The process that starts it owns it. It ends when the owner does, whatever the reason: a
-  # link does not carry a normal exit, and nobody is left to read what it buffers. The
-  # connection process sees it end and resets the request.
-  def start_link(stream, send_headers_or_trailers?) do
-    GenServer.start_link(__MODULE__, {stream, send_headers_or_trailers?, self()})
+  alias GRPC.Client.Adapter
+  alias GRPC.Client.ErrorMetadata
+
+  # The owner ends this process even on a normal exit, so an unread response cannot
+  # hold its request open after the caller exits.
+  def start_link(stream, send_headers_or_trailers?, deadline) do
+    GenServer.start_link(__MODULE__, {stream, send_headers_or_trailers?, deadline, self()})
   end
 
   @doc """
@@ -40,31 +42,41 @@ defmodule GRPC.Client.Adapters.Mint.StreamResponseProcess do
   for a response that may never arrive — the connection process notifies this
   process, so anything that stops it from doing so (a connection that goes down
   without cleaning up, for instance) would otherwise block the caller forever.
-  `{:deadline, at}`, with `at` a `System.monotonic_time(:millisecond)` instant, bounds
-  the whole stream instead: each wait lasts until then.
-  Defaults to `:infinity` to keep the previous behaviour for callers that do not
-  ask for a deadline.
+  `{:deadline, at}` bounds the whole stream, where `at` is a
+  `System.monotonic_time(:millisecond)` timestamp.
+  Pass `:infinity` to wait indefinitely.
   """
-  def build_stream(pid, produce_trailers? \\ true, timeout \\ :infinity) do
-    Stream.unfold(pid, fn
+  def build_stream(pid, produce_trailers?, timeout),
+    do: build_stream(pid, produce_trailers?, timeout, nil)
+
+  def build_stream(pid, produce_trailers?, timeout, flag) do
+    Stream.unfold({pid, flag}, fn
       :halt ->
         nil
 
-      pid ->
-        pid
+      source ->
+        source
         |> get_response(timeout)
-        |> process_response(produce_trailers?, pid, timeout)
+        |> process_response(produce_trailers?, source, timeout)
     end)
   end
 
-  defp get_response(pid, {:deadline, at}) do
-    get_response(pid, max(at - System.monotonic_time(:millisecond), 0))
+  defp get_response(source, {:deadline, at}) do
+    get_response(source, max(at - System.monotonic_time(:millisecond), 0))
   end
 
-  defp get_response(pid, timeout) do
+  defp get_response({pid, flag}, timeout) do
     GenServer.call(pid, :get_response, timeout)
   catch
-    :exit, {:timeout, {GenServer, :call, _args}} -> :deadline_exceeded
+    :exit, {:timeout, {GenServer, :call, _args}} ->
+      :deadline_exceeded
+
+    :exit, {reason, {GenServer, :call, _args}} = exit_reason when reason in [:normal, :noproc] ->
+      if flag != nil and :atomics.get(flag, 1) == 1 do
+        nil
+      else
+        :erlang.raise(:exit, exit_reason, __STACKTRACE__)
+      end
   end
 
   defp process_response(nil = _response, _produce_trailers, _pid, _timeout), do: nil
@@ -123,12 +135,13 @@ defmodule GRPC.Client.Adapters.Mint.StreamResponseProcess do
   # Callbacks
 
   @impl true
-  def init({stream, send_headers_or_trailers?, owner}) do
+  def init({stream, send_headers_or_trailers?, deadline, owner}) do
     owner_monitor = Process.monitor(owner)
 
     state = %{
       owner_monitor: owner_monitor,
       grpc_stream: stream,
+      deadline: deadline,
       send_headers_or_trailers: send_headers_or_trailers?,
       buffer: <<>>,
       responses: :queue.new(),
@@ -184,6 +197,22 @@ defmodule GRPC.Client.Adapters.Mint.StreamResponseProcess do
   def handle_call(
         {:consume_response, {type, _}} = event,
         from,
+        %{pending_status: {:error, _}, terminated: false} = state
+      )
+      when type in [:data, :trailers] do
+    state =
+      if state.send_headers_or_trailers do
+        %{state | responses: :queue.in({:headers, state.headers}, state.responses)}
+      else
+        state
+      end
+
+    handle_call(event, from, %{state | pending_status: nil})
+  end
+
+  def handle_call(
+        {:consume_response, {type, _}} = event,
+        from,
         %{terminated: :initial_status} = state
       )
       when type in [:data, :trailers] do
@@ -214,11 +243,12 @@ defmodule GRPC.Client.Adapters.Mint.StreamResponseProcess do
   end
 
   def handle_call(
-        {:consume_response, {:error, _error} = error},
+        {:consume_response, {:error, error}},
         _from,
         %{responses: responses} = state
       ) do
-    # An error ends the stream: the request is reset after it, so no `:done` follows.
+    error = {:error, map_reset_error(error, state.deadline)}
+
     {:reply, :ok, %{state | responses: :queue.in(error, responses), terminated: true, done: true},
      {:continue, :produce_response}}
   end
@@ -282,6 +312,27 @@ defmodule GRPC.Client.Adapters.Mint.StreamResponseProcess do
   def handle_call({:consume_response, :done}, _from, state) do
     {:reply, :ok, %{state | done: true}, {:continue, :produce_response}}
   end
+
+  defp map_reset_error(
+         %{__struct__: Mint.HTTPError, reason: {:server_closed_request, :refused_stream}},
+         _deadline
+       ) do
+    GRPC.RPCError.exception(GRPC.Status.unavailable(), "stream reset by server (REFUSED_STREAM)")
+  end
+
+  defp map_reset_error(
+         %{__struct__: Mint.HTTPError, reason: {:server_closed_request, :cancel}} = error,
+         deadline
+       )
+       when is_integer(deadline) do
+    if System.monotonic_time(:millisecond) >= deadline do
+      :deadline_exceeded
+    else
+      error
+    end
+  end
+
+  defp map_reset_error(error, _deadline), do: error
 
   defp unary_frames(%{grpc_type: type}) when type in [:unary, :client_stream],
     do: GRPC.Client.UnaryBody.new()
@@ -411,7 +462,7 @@ defmodule GRPC.Client.Adapters.Mint.StreamResponseProcess do
 
         state
         |> Map.put(:pending_status, error)
-        |> Map.put(:headers, GRPC.Transport.HTTP2.decode_headers(headers))
+        |> Map.put(:headers, Adapter.decode_headers(headers))
 
       _response ->
         do_consume_headers(:headers, headers, state)
@@ -478,7 +529,7 @@ defmodule GRPC.Client.Adapters.Mint.StreamResponseProcess do
   end
 
   defp get_headers_response(headers, type, response_headers) do
-    decoded_trailers = GRPC.Transport.HTTP2.decode_headers(headers)
+    decoded_trailers = Adapter.decode_headers(headers)
 
     case parse_status(decoded_trailers["grpc-status"]) do
       nil when type == :trailers ->
@@ -521,7 +572,7 @@ defmodule GRPC.Client.Adapters.Mint.StreamResponseProcess do
   defp response_headers_for(_type, _state), do: nil
 
   defp with_metadata(error, headers, trailers),
-    do: %{error | headers: headers, trailers: trailers}
+    do: {error, %ErrorMetadata{headers: headers || %{}, trailers: trailers}}
 
   defp remember_headers({:headers, headers}, state), do: Map.put(state, :headers, headers)
   defp remember_headers(_response, state), do: state

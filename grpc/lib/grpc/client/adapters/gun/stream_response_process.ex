@@ -24,7 +24,7 @@ if Code.ensure_loaded?(:gun) do
     require Logger
 
     @terminated_stream_error {:error, {:connection_error, :closed}}
-    @cancel_grace 1_000
+    @cancel_grace 100
 
     def start_link do
       GenServer.start_link(__MODULE__, [])
@@ -161,6 +161,20 @@ if Code.ensure_loaded?(:gun) do
     def handle_info({:gun_trailers, _conn_pid, _stream_ref, trailers}, state) do
       state
       |> push_message({:trailers, trailers}, true)
+    end
+
+    # A server can reset its stream at the deadline before our timer message
+    # arrives. Classify the reset here, before a slow reader can delay delivery.
+    def handle_info(
+          {:gun_error, _conn_pid, _stream_ref, {:stream_error, :cancel, _} = reason},
+          %{deadline: deadline} = state
+        )
+        when is_integer(deadline) do
+      if deadline <= System.monotonic_time(:millisecond) do
+        push_message(state, {:error, :timeout}, true)
+      else
+        push_message(state, {:error, {:stream_error, reason}}, true)
+      end
     end
 
     def handle_info({:gun_error, _conn_pid, _stream_ref, reason}, state) do

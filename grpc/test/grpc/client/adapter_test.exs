@@ -11,6 +11,35 @@ defmodule GRPC.Client.AdapterTest do
   @headers [{"authorization", "Bearer secret-token"}, {"te", "trailers"}]
   @body "secret-body"
 
+  describe "response metadata" do
+    test "preserves the wire order of repeated fields without splitting ordinary commas" do
+      decoded =
+        Adapter.decode_headers([
+          {"x-example", "a,b"},
+          {"x-example-bin", "AA=="},
+          {"x-example", "c"},
+          {"x-example-bin", "/w"},
+          {"x-example", "d"},
+          {"grpc-message", "not%20found"},
+          {"grpc-status", "5"}
+        ])
+
+      assert Adapter.response_headers(decoded, :lists) == %{
+               "x-example" => ["a,b", "c", "d"],
+               "x-example-bin" => [<<0>>, <<255>>],
+               "grpc-message" => ["not found"],
+               "grpc-status" => ["5"]
+             }
+
+      assert Adapter.response_headers(decoded, true) == %{
+               "x-example" => "d",
+               "x-example-bin" => <<255>>,
+               "grpc-message" => "not found",
+               "grpc-status" => "5"
+             }
+    end
+  end
+
   describe "decode_reply/3" do
     test "returns the decoded reply" do
       point = %Routeguide.Point{latitude: 1, longitude: 2}
@@ -51,13 +80,30 @@ defmodule GRPC.Client.AdapterTest do
     test "Mint request and stream_request_body are redacted" do
       pid = dead_pid()
       ref = make_ref()
-      opts = [stream_response_pid: self()]
+      response_pid = self()
 
       assert {:noproc,
               {GenServer, :call,
-               [^pid, {:request, "POST", @path, :redacted, :redacted, ^opts}, 5_000]}} =
+               [
+                 ^pid,
+                 {:request, "POST", @path, :redacted, :redacted,
+                  [
+                    stream_response_pid: ^response_pid,
+                    protocol: :grpc,
+                    codec: GRPC.Codec.Proto
+                  ]},
+                 5_000
+               ]}} =
                catch_exit(
-                 MintConnectionProcess.request(pid, "POST", @path, @headers, @body, opts)
+                 MintConnectionProcess.request(
+                   pid,
+                   "POST",
+                   @path,
+                   @headers,
+                   @body,
+                   response_pid,
+                   GRPC.Codec.Proto
+                 )
                )
 
       assert {:noproc, {GenServer, :call, [^pid, {:stream_body, ^ref, :redacted}, _]}} =

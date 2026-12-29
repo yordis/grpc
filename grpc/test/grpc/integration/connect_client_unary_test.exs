@@ -69,6 +69,25 @@ defmodule GRPC.Integration.ConnectClientUnaryTest do
         end)
       end
 
+      test "returns list-form response headers and trailers", %{
+        protocols: protocols,
+        adapter: adapter
+      } do
+        run_server(HelloServer, fn port ->
+          channel = connect(port, adapter, adapter_opts: [protocols: protocols])
+
+          assert {:ok, %Helloworld.HelloReply{}, %{headers: headers, trailers: trailers}} =
+                   Helloworld.Greeter.Stub.say_hello(
+                     channel,
+                     %Helloworld.HelloRequest{name: "connect"},
+                     return_headers: :lists
+                   )
+
+          assert headers["x-custom-header"] == ["from-server"]
+          assert trailers["x-custom-trailer"] == ["from-server-trailer"]
+        end)
+      end
+
       test "compresses the request and decompresses the reply", %{
         protocols: protocols,
         adapter: adapter

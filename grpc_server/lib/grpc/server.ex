@@ -405,17 +405,28 @@ defmodule GRPC.Server do
        ) do
     with {:ok, body} <- unpack_body(codec, data),
          {:ok, message} <- validate_message(stream, body),
-         :ok <- check_decompressed_length(message),
+         :ok <- check_decompressed_length(stream, message),
          {:ok, request} <- decode_enveloped(stream, codec, message, req_mod) do
       call_with_interceptors(res_stream, func_name, stream, request)
     end
   end
 
   # The limit is for a message as it travels, and for it once decompressed.
-  defp check_decompressed_length(message) do
+  defp check_decompressed_length(%{access_mode: :connectrpc}, message) do
     case message_too_large(byte_size(message)) do
       nil -> :ok
       error -> {:error, error}
+    end
+  end
+
+  defp check_decompressed_length(_stream, message) do
+    if Application.get_env(:grpc, :server_max_receive_message_length) do
+      case message_too_large(byte_size(message)) do
+        nil -> :ok
+        error -> {:error, error}
+      end
+    else
+      :ok
     end
   end
 
@@ -439,23 +450,34 @@ defmodule GRPC.Server do
     do: {:error, RPCError.exception(:unimplemented, "A unary call takes one message, got none")}
 
   defp validate_message(stream, body) do
-    case GRPC.Message.from_data(stream, body) do
-      {:ok, message, <<>>} ->
-        {:ok, message}
+    with :ok <- check_declared_length(body) do
+      case GRPC.Message.from_data(stream, body) do
+        {:ok, message, <<>>} ->
+          {:ok, message}
 
-      {:ok, _message, <<_flag, length::32, _::binary-size(length), _::binary>>} ->
-        {:error, RPCError.exception(:unimplemented, "A unary call takes one message, got more")}
+        {:ok, _message, <<_flag, length::32, _::binary-size(length), _::binary>>} ->
+          {:error, RPCError.exception(:unimplemented, "A unary call takes one message, got more")}
 
-      {:ok, _message, _not_a_message} ->
-        {:error, RPCError.exception(:internal, "The request has bytes after its message")}
+        {:ok, _message, _not_a_message} ->
+          {:error, RPCError.exception(:internal, "The request has bytes after its message")}
 
-      {:trailers, _trailers, _rest} ->
-        {:error, RPCError.exception(:internal, "A request cannot carry a trailers frame")}
+        {:trailers, _trailers, _rest} ->
+          {:error, RPCError.exception(:internal, "A request cannot carry a trailers frame")}
 
-      {:error, _error} = error ->
-        error
+        {:error, _error} = error ->
+          error
+      end
     end
   end
+
+  defp check_declared_length(<<_flag::8, length::32, _::binary>>) do
+    case message_too_large(length) do
+      nil -> :ok
+      error -> {:error, error}
+    end
+  end
+
+  defp check_declared_length(_body), do: :ok
 
   defp decode_request(codec, data, req_mod) do
     {:ok, codec.decode(data, req_mod)}
@@ -504,7 +526,12 @@ defmodule GRPC.Server do
 
   defp decompress!(%{compressor: compressor} = stream, 1, message) do
     message = compressor.decompress(message)
-    check_message_length!(message)
+
+    case check_decompressed_length(stream, message) do
+      :ok -> :ok
+      {:error, error} -> raise error
+    end
+
     message
   rescue
     error in RPCError ->
@@ -539,6 +566,13 @@ defmodule GRPC.Server do
     Application.get_env(:grpc, :max_message_length, Bitwise.bsl(1, 31))
   end
 
+  defp max_receive_message_length do
+    case Application.get_env(:grpc, :server_max_receive_message_length) do
+      nil -> max_message_length()
+      limit -> min(limit, max_message_length())
+    end
+  end
+
   # The limit of a message the server sends: `:max_send_message_length`, 2 GiB by default.
   # It is independent of the limit of what the server receives, so a reply such as an echo
   # with fields added is not refused because the request was near the receive limit.
@@ -554,7 +588,7 @@ defmodule GRPC.Server do
   # The error for a message of `length` bytes, or `nil` when it is within the limit.
   @doc false
   def message_too_large(length) do
-    max_length = max_message_length()
+    max_length = max_receive_message_length()
 
     if length > max_length do
       RPCError.exception(

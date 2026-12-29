@@ -17,11 +17,14 @@ defmodule GRPC.Server.Connect.GetTest do
   defmodule ReadServer do
     use GRPC.Server, service: ReadService, connect: true, compressors: [GRPC.Compressor.Gzip]
 
+    def read(%{"name" => name}, stream), do: read(%{name: name}, stream)
+
     def read(req, stream) do
       GRPC.Server.set_trailers(stream, %{"x-custom-trailer" => "from-server-trailer"})
       %Helloworld.HelloReply{message: "Hello, #{req.name}"}
     end
 
+    def write(%{"name" => name}, stream), do: write(%{name: name}, stream)
     def write(req, _stream), do: %Helloworld.HelloReply{message: "Wrote, #{req.name}"}
   end
 

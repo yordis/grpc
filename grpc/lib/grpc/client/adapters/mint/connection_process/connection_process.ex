@@ -39,7 +39,7 @@ if Code.ensure_loaded?(Mint.HTTP) do
     @doc """
     Starts and link connection process
     """
-    def start_link(scheme, host, port, opts \\ []) do
+    def start_link(scheme, host, port, opts) do
       opts = Keyword.put(opts, :parent, self())
       GenServer.start_link(__MODULE__, {scheme, host, port, opts})
     end
@@ -50,11 +50,17 @@ if Code.ensure_loaded?(Mint.HTTP) do
     If the call exits (the connection process is busy past the call timeout, or
     dead), the exit reason has the headers and body replaced with `:redacted`.
 
-    ## Options
-
-      * :stream_response_pid (required) - the process to where send the responses coming from the connection will be sent to be processed
+    Responses are sent to stream_response_pid and checked against the requested codec.
     """
-    def request(pid, method, path, headers, body, opts \\ []) do
+    def request(pid, method, path, headers, body, stream_response_pid, codec) do
+      request(pid, method, path, headers, body,
+        stream_response_pid: stream_response_pid,
+        protocol: :grpc,
+        codec: codec
+      )
+    end
+
+    def request(pid, method, path, headers, body, opts) do
       request = {:request, method, path, headers, body, opts}
 
       case Adapter.call(pid, request) do
@@ -139,7 +145,7 @@ if Code.ensure_loaded?(Mint.HTTP) do
     `timeout` bounds the wait for the connection process to acknowledge the
     cancellation, for callers that are already past a deadline of their own.
     """
-    def cancel(pid, request_ref, timeout \\ 5_000) do
+    def cancel(pid, request_ref, timeout) do
       GenServer.call(pid, {:cancel_request, request_ref}, timeout)
     end
 
@@ -260,9 +266,10 @@ if Code.ensure_loaded?(Mint.HTTP) do
           state
         )
         when stream_or_nil in [:stream, nil] do
+      stream_response_pid = opts[:stream_response_pid]
+
       case Mint.HTTP.request(state.conn, method, path, headers, stream_or_nil) do
         {:ok, conn, request_ref} ->
-          stream_response_pid = opts[:stream_response_pid]
           monitor_ref = if is_pid(stream_response_pid), do: Process.monitor(stream_response_pid)
 
           new_state =
@@ -272,7 +279,8 @@ if Code.ensure_loaded?(Mint.HTTP) do
               request_ref,
               stream_response_pid,
               monitor_ref,
-              opts[:protocol]
+              opts[:protocol] || :grpc,
+              opts[:codec]
             )
 
           emit_streams(new_state)
@@ -289,10 +297,11 @@ if Code.ensure_loaded?(Mint.HTTP) do
           _from,
           state
         ) do
+      stream_response_pid = opts[:stream_response_pid]
+
       case Mint.HTTP.request(state.conn, method, path, headers, :stream) do
         {:ok, conn, request_ref} ->
           queue = :queue.in({request_ref, body, nil}, state.request_stream_queue)
-          stream_response_pid = opts[:stream_response_pid]
           monitor_ref = if is_pid(stream_response_pid), do: Process.monitor(stream_response_pid)
 
           new_state =
@@ -303,7 +312,8 @@ if Code.ensure_loaded?(Mint.HTTP) do
               request_ref,
               stream_response_pid,
               monitor_ref,
-              opts[:protocol]
+              opts[:protocol] || :grpc,
+              opts[:codec]
             )
 
           emit_streams(new_state)
@@ -633,25 +643,10 @@ if Code.ensure_loaded?(Mint.HTTP) do
       if State.empty_headers?(state, request_ref) do
         status = state.requests[request_ref].response.status
 
-        case GRPC.Client.HTTPStatus.check(status, headers) do
+        case GRPC.Client.HTTPStatus.check(status, headers, state.requests[request_ref].codec) do
           :ok ->
-            content_type =
-              headers |> GRPC.Transport.HTTP2.decode_headers() |> Map.get("content-type")
-
-            if status != 200 or GRPC.Transport.HTTP2.grpc_content_type?(content_type) do
-              new_state = State.update_response_headers(state, request_ref, headers)
-              consume_or_cancel_stream(new_state, request_ref, :headers, headers)
-            else
-              error =
-                GRPC.RPCError.exception(
-                  GRPC.Status.unknown(),
-                  "Unexpected content-type: #{inspect(content_type)}"
-                )
-
-              state
-              |> consume_or_cancel_stream(request_ref, :error, error)
-              |> cancel_refused_stream(request_ref)
-            end
+            new_state = State.update_response_headers(state, request_ref, headers)
+            consume_or_cancel_stream(new_state, request_ref, :headers, headers)
 
           {:error, error} ->
             end_stream_response(State.stream_response_pid(state, request_ref), error)

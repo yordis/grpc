@@ -36,6 +36,7 @@ if Code.ensure_loaded?(Mint.HTTP) do
     """
 
     alias GRPC.Channel
+    alias GRPC.Client.Adapter
     alias GRPC.Client.Connect
     alias GRPC.Client.HTTPVersions
     alias GRPC.Client.Adapters.Mint.ConnectionProcess
@@ -212,13 +213,22 @@ if Code.ensure_loaded?(Mint.HTTP) do
     end
 
     @impl true
-    # A call that failed before it was sent has nothing to cancel.
+    def cancel(%{payload: %{response: {:error, _error}, stream_response_pid: pid}}) do
+      quietly(fn -> GenServer.stop(pid, :normal, @cleanup_timeout) end)
+      :ok
+    end
+
     def cancel(%{payload: %{response: {:error, _error}}}), do: :ok
+
+    def cancel(%{payload: %{__on_request__: true}} = stream) do
+      give_up_on_request(stream, stream.payload.stream_response_pid)
+      :ok
+    end
 
     def cancel(stream) do
       %{payload: %{response: {:ok, %{request_ref: request_ref}}}} = stream
 
-      ConnectionProcess.cancel(conn_pid(stream), request_ref)
+      ConnectionProcess.cancel(conn_pid(stream), request_ref, 5_000)
     end
 
     # A call that found an HTTP/1.1 connection busy runs on a connection of its own.
@@ -360,12 +370,17 @@ if Code.ensure_loaded?(Mint.HTTP) do
            opts
          )
          when request_type in [:bidirectional_stream, :server_stream] do
-      produce_trailers? = opts[:return_headers] == true
+      produce_trailers? = opts[:return_headers] in [true, :lists]
 
       stream =
         pid
-        |> StreamResponseProcess.build_stream(produce_trailers?, call_timeout(grpc_stream))
+        |> StreamResponseProcess.build_stream(
+          produce_trailers?,
+          call_timeout(grpc_stream),
+          grpc_stream.cancel_flag
+        )
         |> Stream.map(&deadline_error(&1, grpc_stream, pid))
+        |> Stream.map(&stream_result(&1, opts))
 
       headers_or_error = Enum.at(stream, 0)
       # if this check fails then an error tuple will be returned
@@ -388,7 +403,11 @@ if Code.ensure_loaded?(Mint.HTTP) do
          when request_type in [:client_stream, :unary] do
       responses =
         pid
-        |> StreamResponseProcess.build_stream(true, recv_timeout(stream, request_type, opts))
+        |> StreamResponseProcess.build_stream(
+          true,
+          recv_timeout(stream, request_type, opts),
+          stream.cancel_flag
+        )
         |> Enum.to_list()
 
       case check_for_error(responses) do
@@ -396,25 +415,23 @@ if Code.ensure_loaded?(Mint.HTTP) do
           case Keyword.get_values(responses, :ok) do
             [data] ->
               if opts[:return_headers] do
-                {:ok, data, get_headers_and_trailers(responses)}
+                {:ok, data, get_headers_and_trailers(responses, opts[:return_headers])}
               else
                 {:ok, data}
               end
 
             [] ->
               GRPC.Client.Telemetry.mark_rpc_failure(:remote, nil)
-
               {:error, missing_reply_error(stream)}
 
             _several ->
               GRPC.Client.Telemetry.mark_rpc_failure(:remote, nil)
-
-              {:error,
-               GRPC.RPCError.exception(
-                 GRPC.Status.unimplemented(),
-                 "Received more than one message for a call that returns one."
-               )}
+              {:error, multiple_reply_error(stream)}
           end
+
+        {:error, {%GRPC.RPCError{}, _metadata} = error} ->
+          GRPC.Client.Telemetry.mark_rpc_failure(:remote, nil)
+          stream_result({:error, error}, opts)
 
         {:error, :deadline_exceeded} ->
           give_up_on_request(stream, pid)
@@ -430,34 +447,36 @@ if Code.ensure_loaded?(Mint.HTTP) do
           GRPC.Client.Telemetry.mark_rpc_failure(:remote, nil)
           {:error, error}
 
-        {:error, %Mint.HTTPError{reason: {:server_closed_request, :cancel}} = error} ->
-          if reset_at_deadline?(stream) do
-            give_up_on_request(stream, pid)
-            GRPC.Client.Telemetry.mark_rpc_failure(:after_dispatch, :deadline)
-
-            {:error,
-             GRPC.RPCError.exception(GRPC.Status.deadline_exceeded(), "deadline exceeded")}
-          else
-            mark_transport_failure(error)
-            {:error, rpc_error({:error, error})}
-          end
-
         {:error, error} ->
           mark_transport_failure(error)
           {:error, rpc_error({:error, error})}
       end
     end
 
+    defp stream_result({:error, {%GRPC.RPCError{} = error, metadata}}, opts),
+      do: Adapter.scope_error_metadata({:error, error, metadata}, opts)
+
+    defp stream_result({type, headers}, opts) when type in [:headers, :trailers] do
+      {type, Adapter.response_headers(headers, opts[:return_headers])}
+    end
+
+    defp stream_result(response, _opts), do: response
+
     defp missing_reply_error(%{channel: %{protocol: :grpc}}),
-      do: GRPC.RPCError.exception(GRPC.Status.internal(), "Missing reply message")
+      do: GRPC.Client.UnaryBody.missing_message() |> elem(1)
 
     defp missing_reply_error(_stream),
       do: GRPC.RPCError.exception(GRPC.Status.unimplemented(), "Missing response message.")
 
-    defp reset_at_deadline?(%{payload: %{deadline: deadline}}),
-      do: GRPC.Client.ResetCode.at_deadline?(deadline)
+    defp multiple_reply_error(%{channel: %{protocol: :grpc}}),
+      do: GRPC.Client.UnaryBody.error()
 
-    defp reset_at_deadline?(_stream), do: false
+    defp multiple_reply_error(_stream),
+      do:
+        GRPC.RPCError.exception(
+          GRPC.Status.unimplemented(),
+          "Received more than one message for a call that returns one."
+        )
 
     # Only unary receives are bounded. Server and bidirectional streams are
     # consumed lazily by the caller, where a gap between messages is expected
@@ -476,7 +495,17 @@ if Code.ensure_loaded?(Mint.HTTP) do
       end
     end
 
-    defp recv_timeout(stream, :client_stream, _opts), do: call_timeout(stream)
+    defp recv_timeout(stream, :client_stream, opts) do
+      earliest_deadline(call_timeout(stream), recv_timeout(stream, :unary, opts))
+    end
+
+    defp earliest_deadline(call_timeout, :infinity), do: call_timeout
+
+    defp earliest_deadline(:infinity, timeout),
+      do: {:deadline, System.monotonic_time(:millisecond) + timeout}
+
+    defp earliest_deadline({:deadline, deadline}, timeout),
+      do: {:deadline, min(deadline, System.monotonic_time(:millisecond) + timeout)}
 
     # The caller stopped waiting on a request that is still open. Reset it so the
     # server stops working on it, and stop the process that buffers the response:
@@ -521,18 +550,6 @@ if Code.ensure_loaded?(Mint.HTTP) do
 
     # A reset or a closed connection reaches the stream as the Mint error, which
     # must not leak out of the client.
-    defp deadline_error(
-           {:error, %Mint.HTTPError{reason: {:server_closed_request, :cancel}} = error},
-           stream,
-           pid
-         ) do
-      if reset_at_deadline?(stream) do
-        deadline_error({:error, :deadline_exceeded}, stream, pid)
-      else
-        {:error, rpc_error({:error, error})}
-      end
-    end
-
     defp deadline_error({:error, %mod{} = error}, _stream, _pid)
          when mod in [Mint.HTTPError, Mint.TransportError] do
       {:error, rpc_error({:error, error})}
@@ -617,17 +634,23 @@ if Code.ensure_loaded?(Mint.HTTP) do
            method \\ "POST"
          ) do
       headers = request_headers(stream, opts, method)
+      deadline = request_deadline(opts[:deadline] || opts[:timeout])
 
       {:ok, stream_response_pid} =
-        StreamResponseProcess.start_link(stream, return_headers_for_request?(stream, opts))
+        StreamResponseProcess.start_link(
+          stream,
+          return_headers_for_request?(stream, opts),
+          deadline
+        )
 
       response =
         try do
           ConnectionProcess.request(pid, method, path, headers, body,
             stream_response_pid: stream_response_pid,
             protocol: stream.channel.protocol,
-            deadline: request_deadline(opts[:deadline] || opts[:timeout]),
-            cancel: opts[:cancel]
+            deadline: deadline,
+            cancel: opts[:cancel],
+            codec: stream.codec
           )
         catch
           :exit, reason ->
@@ -638,7 +661,7 @@ if Code.ensure_loaded?(Mint.HTTP) do
       stream
       |> GRPC.Client.Stream.put_payload(:response, response)
       |> GRPC.Client.Stream.put_payload(:stream_response_pid, stream_response_pid)
-      |> GRPC.Client.Stream.put_payload(:deadline, request_deadline(opts[:timeout]))
+      |> GRPC.Client.Stream.put_payload(:deadline, deadline)
     end
 
     defp request_headers(%{channel: %{protocol: :connect}} = stream, opts, method),
@@ -658,8 +681,11 @@ if Code.ensure_loaded?(Mint.HTTP) do
 
     defp request_deadline(_timeout), do: nil
 
-    defp get_headers_and_trailers(responses) do
-      %{headers: Keyword.get(responses, :headers), trailers: Keyword.get(responses, :trailers)}
+    defp get_headers_and_trailers(responses, format) do
+      %{
+        headers: Adapter.response_headers(Keyword.get(responses, :headers), format),
+        trailers: Adapter.response_headers(Keyword.get(responses, :trailers), format)
+      }
     end
 
     def check_for_error(responses) do
@@ -677,7 +703,7 @@ if Code.ensure_loaded?(Mint.HTTP) do
 
     defp return_headers_for_request?(_stream, opts) do
       # Explicitly check for true to ensure the boolean type here
-      opts[:return_headers] == true
+      opts[:return_headers] in [true, :lists]
     end
 
     defp mark_transport_failure(%Mint.TransportError{}) do

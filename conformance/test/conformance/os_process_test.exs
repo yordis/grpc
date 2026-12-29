@@ -6,25 +6,33 @@ defmodule Conformance.OSProcessTest do
   # A pid can be reused once its process has gone, so a test that stops a program after the
   # fact must not kill whatever holds that pid by then.
   test "stops the process it started" do
-    {_port, os_pid} = sleeper()
-    identity = OSProcess.identity(os_pid)
+    {port, os_pid} = sleeper()
 
-    OSProcess.stop(os_pid, identity)
+    try do
+      OSProcess.stop(port, os_pid)
 
-    assert wait_until_gone(os_pid)
+      assert wait_until_gone(os_pid)
+    after
+      OSProcess.stop(port)
+    end
   end
 
   test "leaves alone a process that is not the one it started" do
-    {_port, os_pid} = sleeper()
-    on_exit(fn -> System.cmd("kill", [Integer.to_string(os_pid)]) end)
+    {port, os_pid} = sleeper()
 
-    OSProcess.stop(os_pid, "not the process that was started")
+    try do
+      OSProcess.stop(port, os_pid + 1)
 
-    assert OSProcess.alive?(os_pid)
+      assert OSProcess.alive?(os_pid)
+    after
+      OSProcess.stop(port)
+    end
   end
 
   defp sleeper do
-    port = Port.open({:spawn_executable, System.find_executable("sleep")}, [:binary, args: ["60"]])
+    port =
+      Port.open({:spawn_executable, System.find_executable("sleep")}, [:binary, args: ["60"]])
+
     {:os_pid, os_pid} = Port.info(port, :os_pid)
     {port, os_pid}
   end

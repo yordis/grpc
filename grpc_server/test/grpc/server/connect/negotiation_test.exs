@@ -11,6 +11,8 @@ defmodule GRPC.Server.Connect.NegotiationTest do
       connect: true,
       compressors: [GRPC.Compressor.Gzip]
 
+    def say_hello(%{"name" => name}, stream), do: say_hello(%{name: name}, stream)
+
     def say_hello(%{name: "slow"}, _stream) do
       Process.sleep(1_000)
       %Helloworld.HelloReply{message: "late"}

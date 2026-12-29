@@ -82,6 +82,27 @@ defmodule GRPC.Integration.ConnectClientStreamTest do
         end)
       end
 
+      test "a server stream returns trailers when response metadata uses lists", %{
+        protocols: protocols,
+        adapter: adapter
+      } do
+        run_server(FeatureServer, fn port ->
+          channel = connect(port, adapter, adapter_opts: [protocols: protocols])
+
+          assert {:ok, replies, %{headers: headers}} =
+                   Routeguide.RouteGuide.Stub.list_features(
+                     channel,
+                     %Routeguide.Rectangle{lo: %Routeguide.Point{}, hi: %Routeguide.Point{}},
+                     return_headers: :lists
+                   )
+
+          assert headers["x-custom-header"] == ["from-server"]
+
+          assert {:trailers, %{"x-custom-trailer" => ["from-server-trailer"]}} =
+                   List.last(Enum.to_list(replies))
+        end)
+      end
+
       test "a server stream ends with the error of the server", %{
         protocols: protocols,
         adapter: adapter

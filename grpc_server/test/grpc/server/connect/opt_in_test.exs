@@ -9,6 +9,8 @@ defmodule GRPC.Server.Connect.OptInTest do
   defmodule PlainServer do
     use GRPC.Server, service: Transcode.Messaging.Service, http_transcode: true
 
+    def create_message(%{"name" => name}, stream), do: create_message(%{name: name}, stream)
+
     def create_message(%{name: "missing"}, _stream) do
       raise GRPC.RPCError, status: :not_found, message: "no such name"
     end
@@ -21,6 +23,8 @@ defmodule GRPC.Server.Connect.OptInTest do
       service: Transcode.Messaging.Service,
       http_transcode: true,
       connect: true
+
+    def create_message(%{"name" => name}, stream), do: create_message(%{name: name}, stream)
 
     def create_message(%{name: "missing"}, _stream) do
       raise GRPC.RPCError, status: :not_found, message: "no such name"
@@ -74,7 +78,8 @@ defmodule GRPC.Server.Connect.OptInTest do
         run_server(PlainServer, fn port ->
           response = post(port, unquote(version), "application/connect+json", "{}")
 
-          refute ConnectClient.header(response, "content-type") =~ "application/connect"
+          assert response.status == 415
+          assert ConnectClient.header(response, "content-type") == nil
         end)
       end
 

@@ -45,11 +45,11 @@ defmodule GRPC.Integration.ClientMetadataTest do
 
         assert {:ok, %Helloworld.HelloReply{}, %{headers: headers, trailers: trailers}} =
                  Helloworld.Greeter.Stub.say_hello(channel, %Helloworld.HelloRequest{name: "x"},
-                   return_headers: true
+                   return_headers: :lists
                  )
 
-        assert headers["x-custom-header"] == "foo,bar,baz"
-        assert trailers["x-custom-trailer"] == "one,two"
+        assert headers["x-custom-header"] == ["foo", "bar", "baz"]
+        assert trailers["x-custom-trailer"] == ["one", "two"]
       end
 
       test "a repeated response header and trailer of a client stream keep every value",
@@ -67,10 +67,10 @@ defmodule GRPC.Integration.ClientMetadataTest do
         stream = GRPC.Stub.send_request(stream, %Routeguide.Point{}, end_stream: true)
 
         assert {:ok, %Routeguide.RouteSummary{}, %{headers: headers, trailers: trailers}} =
-                 GRPC.Stub.recv(stream, return_headers: true)
+                 GRPC.Stub.recv(stream, return_headers: :lists)
 
-        assert headers["x-custom-header"] == "foo,bar,baz"
-        assert trailers["x-custom-trailer"] == "one,two"
+        assert headers["x-custom-header"] == ["foo", "bar", "baz"]
+        assert trailers["x-custom-trailer"] == ["one", "two"]
       end
 
       test "a repeated response header and trailer of a server stream keep every value",
@@ -86,15 +86,15 @@ defmodule GRPC.Integration.ClientMetadataTest do
 
         {:ok, replies, %{headers: headers}} =
           Routeguide.RouteGuide.Stub.list_features(channel, %Routeguide.Rectangle{},
-            return_headers: true
+            return_headers: :lists
           )
 
-        assert headers["x-custom-header"] == "foo,bar,baz"
+        assert headers["x-custom-header"] == ["foo", "bar", "baz"]
 
         assert [{:ok, %Routeguide.Feature{name: "a"}}, {:trailers, trailers}] =
                  Enum.to_list(replies)
 
-        assert trailers["x-custom-trailer"] == "one,two"
+        assert trailers["x-custom-trailer"] == ["one", "two"]
       end
 
       test "a binary header value is decoded with or without padding", %{adapter: adapter} do

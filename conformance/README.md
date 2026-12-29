@@ -18,7 +18,11 @@ conformance/bin/fetch-runner      # downloads the pinned runner (v1.0.9), verifi
 
 The runner lands in `conformance/.runner/` (gitignored). The harness builds against the
 sibling `grpc`, `grpc_server` and `grpc_core` directories, so local library changes are used
-as is. After changing library code, recompile the path dependencies:
+as is. Install `protoc` or set `PROTOC` to its path. `mix compile` generates the Protobuf modules
+from `proto/` into `_build/proto/` whenever the schemas or generators change; generated
+modules are not checked in.
+
+After changing library code, recompile the path dependencies:
 
 ```sh
 cd conformance && mix deps.compile grpc_core grpc_server grpc --force
@@ -29,7 +33,7 @@ cd conformance && mix deps.compile grpc_core grpc_server grpc --force
 Server mode, covering gRPC, gRPC-Web and Connect (4096 cases):
 
 ```sh
-conformance/run.sh config/full.yaml
+conformance/run.sh config/full.yaml --max-servers 1 --parallel 8
 ```
 
 Client mode, gRPC over HTTP/2, with the Mint and the Gun adapter (1092 cases each):
@@ -63,7 +67,7 @@ only when every case outside the list passes and every case in the list still fa
 To see the real state, run without a list:
 
 ```sh
-KNOWN_FAILING= conformance/run.sh config/full.yaml
+KNOWN_FAILING= conformance/run.sh config/full.yaml --max-servers 1 --parallel 8
 ```
 
 ## Run one suite or case
@@ -123,6 +127,7 @@ globs with the root cause written above each group, and remove them as the fixes
 
 ## Layout
 
+- `proto/`: vendored protocol sources used to generate the Protobuf modules.
 - `bin/server`, `bin/client`: launchers started by the runner.
 - `lib/conformance/main.ex`, `service.ex`: server handshake and the conformance service.
 - `lib/conformance/client/`: client program. `call.ex` performs one call through the public

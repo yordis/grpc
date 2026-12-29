@@ -8,6 +8,8 @@ defmodule GRPC.Server.Http1KeepAliveTest do
   defmodule HelloServer do
     use GRPC.Server, service: Helloworld.Greeter.Service, connect: true
 
+    def say_hello(%{"name" => name}, stream), do: say_hello(%{name: name}, stream)
+
     def say_hello(%{name: "boom"}, _stream) do
       raise GRPC.RPCError, status: :unauthenticated, message: "no"
     end

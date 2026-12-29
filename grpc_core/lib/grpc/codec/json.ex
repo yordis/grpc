@@ -63,40 +63,29 @@ if Code.ensure_loaded?(Jason) do
     end
 
     @doc """
-    Decodes JSON into a message.
+    Decodes binary data into a map using the Jason library.
+    Parameters:
 
-    Given a Protobuf message module, it gives the struct of that module, read with
-    the canonical Protobuf JSON mapping (`Protobuf.JSON.decode!/2`). An empty binary
-    is the empty message. For any other `module`, such as `nil`, it gives a map
-    with string keys, as `Jason.decode!/1` does, and `%{}` for an empty binary.
+        binary - The binary data to be decoded.
+        module - Module to be created.
 
-    Raises if the binary is not valid JSON for the message.
+    Returns:
 
-    ## Examples
+    A map representing the decoded data.
+
+    Raises:
+
+    Raises an error if the Jason library is not loaded.
+
+    Example:
 
     ```elixir
-    GRPC.Codec.JSON.decode(~s({"name": "John"}), MyStruct)
-    #=> %MyStruct{name: "John"}
-
-    GRPC.Codec.JSON.decode(~s({"name": "John"}), nil)
-    #=> %{"name" => "John"}
+    binary_data |> GRPC.Codec.JSON.decode(__MODULE__)
     ```
     """
-    def decode(binary, module) do
-      if message_module?(module), do: decode_message(binary, module), else: decode_map(binary)
-    end
+    def decode(<<>>, _module), do: %{}
 
-    defp decode_message(<<>>, module), do: Protobuf.JSON.decode!("{}", module)
-    defp decode_message(binary, module), do: Protobuf.JSON.decode!(binary, module)
-
-    defp decode_map(<<>>), do: %{}
-    defp decode_map(binary), do: Jason.decode!(binary)
-
-    defp message_module?(module) when is_atom(module) and not is_nil(module) do
-      Code.ensure_loaded?(module) and function_exported?(module, :__message_props__, 0)
-    end
-
-    defp message_module?(_module), do: false
+    def decode(binary, _module), do: Jason.decode!(binary)
   end
 else
   defmodule GRPC.Codec.JSON do

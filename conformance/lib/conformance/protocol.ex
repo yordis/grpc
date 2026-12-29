@@ -4,7 +4,7 @@ defmodule Conformance.Protocol do
 
   Both directions bypass the group leader, whose device decodes UTF-8 until something sets it
   to bytes and can be set back by anything that touches its options. Messages are bytes, so
-  they go through raw file handles on the standard descriptors instead.
+  they go through the standard descriptors directly.
 
   The runner reads its messages from stdout, so a log line or any other text there is read
   as a message size. `bin/launch` moves stdout to stderr for everything in the program and
@@ -22,9 +22,22 @@ defmodule Conformance.Protocol do
         :ok = IO.binwrite(:stdio, frame)
 
       fd ->
-        file = File.open!("/dev/fd/#{fd}", [:write, :binary, :raw])
-        :ok = :file.write(file, frame)
-        :ok = File.close(file)
+        true = Port.command(output_port(String.to_integer(fd)), frame)
+        :ok
+    end
+  end
+
+  defp output_port(fd) do
+    key = {__MODULE__, :output_port, fd}
+
+    case Process.get(key) do
+      nil ->
+        port = Port.open({:fd, fd, fd}, [:binary])
+        Process.put(key, port)
+        port
+
+      port ->
+        port
     end
   end
 

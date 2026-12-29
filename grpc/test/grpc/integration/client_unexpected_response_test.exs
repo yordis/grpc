@@ -49,18 +49,16 @@ defmodule GRPC.Integration.ClientUnexpectedResponseTest do
 
       test "a unary reply with an OK status and no message reports an error", %{adapter: adapter} do
         port = ScriptedH2Server.start([{:headers, @ok_headers}, {:headers, @ok_trailers, :fin}])
-        expected_status = if adapter == Mint, do: @internal, else: @unimplemented
 
-        assert {:error, %GRPC.RPCError{status: ^expected_status}} =
+        assert {:error, %GRPC.RPCError{status: @unimplemented}} =
                  adapter |> then(&connect(port, &1)) |> unary()
       end
 
       test "a client stream reply with an OK status and no message reports an error",
            %{adapter: adapter} do
         port = ScriptedH2Server.start([{:headers, @ok_headers}, {:headers, @ok_trailers, :fin}])
-        expected_status = if adapter == Mint, do: @internal, else: @unimplemented
 
-        assert {:error, %GRPC.RPCError{status: ^expected_status}} =
+        assert {:error, %GRPC.RPCError{status: @unimplemented}} =
                  adapter |> then(&connect(port, &1)) |> client_stream()
       end
 
@@ -94,6 +92,52 @@ defmodule GRPC.Integration.ClientUnexpectedResponseTest do
                  adapter |> then(&connect(port, &1)) |> client_stream()
 
         assert status == @internal
+      end
+
+      test "a Connect client stream rejects a second reply as UNIMPLEMENTED", %{
+        adapter: adapter
+      } do
+        message = frame(%Routeguide.RouteSummary{point_count: 1})
+        end_stream = "{}"
+
+        port =
+          ScriptedH2Server.start([
+            {:headers, [{":status", "200"}, {"content-type", "application/connect+proto"}]},
+            {:data,
+             message <>
+               message <>
+               <<0x02, byte_size(end_stream)::32, end_stream::binary>>, :fin}
+          ])
+
+        channel =
+          ScriptedH2Server.connect(port, adapter,
+            protocol: :connect,
+            adapter_opts: [protocols: [:http2]]
+          )
+
+        assert {:error, %GRPC.RPCError{status: @unimplemented}} = client_stream(channel)
+      end
+
+      test "a gRPC-Web unary call rejects a second reply as UNIMPLEMENTED", %{
+        adapter: adapter
+      } do
+        message = frame(%Helloworld.HelloReply{message: "hi"})
+        trailers = "grpc-status: 0\r\n"
+
+        port =
+          ScriptedH2Server.start([
+            {:headers, [{":status", "200"}, {"content-type", "application/grpc-web+proto"}]},
+            {:data, message <> message <> <<0x80, byte_size(trailers)::32, trailers::binary>>,
+             :fin}
+          ])
+
+        channel =
+          ScriptedH2Server.connect(port, adapter,
+            protocol: :grpc_web,
+            adapter_opts: [protocols: [:http2]]
+          )
+
+        assert {:error, %GRPC.RPCError{status: @unimplemented}} = unary(channel)
       end
 
       test "a server stream cut in the middle of a message, then trailers, is an error",
@@ -170,11 +214,11 @@ defmodule GRPC.Integration.ClientUnexpectedResponseTest do
             {:data, frame(%Helloworld.HelloReply{message: "hi"}), :fin}
           ])
 
-        assert {:error, %GRPC.RPCError{status: status, headers: headers}} =
+        assert {:error, %GRPC.RPCError{status: status, message: message}} =
                  adapter |> then(&connect(port, &1)) |> unary()
 
         assert status in [@internal, @unknown]
-        assert is_map(headers)
+        assert message =~ "grpc-status"
       end
 
       test "a grpc-status in the headers is ignored when the trailers have another",

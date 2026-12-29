@@ -416,7 +416,7 @@ if Code.ensure_loaded?(:gun) do
       %{payload: payload} = stream
       deadline = receive_deadline(payload, opts)
 
-      case recv_headers(payload, deadline) do
+      case recv_headers(payload, deadline, stream.codec) do
         {:ok, headers, :fin} ->
           handle_fin_response(headers, opts)
 
@@ -432,11 +432,10 @@ if Code.ensure_loaded?(:gun) do
       %{payload: payload} = stream
       deadline = receive_deadline(payload, opts)
 
-      case recv_headers(payload, deadline) do
+      case recv_headers(payload, deadline, stream.codec) do
         {:ok, headers, :fin} ->
-          # Trailers only: a status OK means the call returned no message.
-          with :ok <- parse_trailers(headers, nil) do
-            {:error, no_response_error(nil, headers)}
+          with :ok <- headers |> parse_trailers(%{}) |> Adapter.scope_error_metadata(opts) do
+            GRPC.Client.UnaryBody.missing_message()
           end
 
         {:ok, headers, :nofin} ->
@@ -458,7 +457,8 @@ if Code.ensure_loaded?(:gun) do
           replies = connect_replies(state, type)
 
           if opts[:return_headers],
-            do: {:ok, replies, %{headers: headers}},
+            do:
+              {:ok, replies, %{headers: Adapter.response_headers(headers, opts[:return_headers])}},
             else: {:ok, replies}
 
         {:error, _} = error ->
@@ -473,7 +473,12 @@ if Code.ensure_loaded?(:gun) do
         {nil, [reply]} ->
           if opts[:return_headers] do
             {:ok, reply,
-             %{headers: Keyword.get(items, :headers), trailers: Keyword.get(items, :trailers)}}
+             %{
+               headers:
+                 Adapter.response_headers(Keyword.get(items, :headers), opts[:return_headers]),
+               trailers:
+                 Adapter.response_headers(Keyword.get(items, :trailers), opts[:return_headers])
+             }}
           else
             {:ok, reply}
           end
@@ -504,7 +509,8 @@ if Code.ensure_loaded?(:gun) do
         response: raw_response(stream),
         response_pid: stream.payload.response_pid,
         deadline: receive_deadline(stream.payload, opts),
-        return_headers: opts[:return_headers] == true,
+        return_headers: opts[:return_headers] in [true, :lists],
+        return_headers_format: opts[:return_headers],
         items: [],
         done: false
       }
@@ -592,6 +598,11 @@ if Code.ensure_loaded?(:gun) do
     defp connect_next(%{items: [{:trailers, _} | rest]} = state) when not state.return_headers,
       do: connect_next(%{state | items: rest})
 
+    defp connect_next(%{items: [{:trailers, trailers} | rest]} = state) do
+      formatted = Adapter.response_headers(trailers, state.return_headers_format)
+      {{:trailers, formatted}, %{state | items: rest}}
+    end
+
     defp connect_next(%{items: [item | rest]} = state), do: {item, %{state | items: rest}}
     defp connect_next(%{done: true}), do: nil
 
@@ -660,9 +671,9 @@ if Code.ensure_loaded?(:gun) do
 
     defp handle_fin_response(headers, opts) do
       # Trailers-only response: headers contain trailers, check status
-      with :ok <- parse_trailers(headers, nil) do
+      with :ok <- headers |> parse_trailers(%{}) |> Adapter.scope_error_metadata(opts) do
         if opts[:return_headers] do
-          {:ok, [], %{headers: headers}}
+          {:ok, [], %{headers: Adapter.response_headers(headers, opts[:return_headers])}}
         else
           {:ok, []}
         end
@@ -673,7 +684,7 @@ if Code.ensure_loaded?(:gun) do
       response = response_stream(stream, headers, opts, deadline)
 
       if opts[:return_headers] do
-        {:ok, response, %{headers: headers}}
+        {:ok, response, %{headers: Adapter.response_headers(headers, opts[:return_headers])}}
       else
         {:ok, response}
       end
@@ -682,14 +693,20 @@ if Code.ensure_loaded?(:gun) do
     defp handle_nofin_response(payload, stream, headers, opts, deadline) do
       # Regular response: fetch body and trailers
       with {:ok, body, trailers} <- recv_body(stream, payload, deadline),
-           {:ok, response, embedded_trailers} <- parse_response(stream, headers, body, trailers) do
+           {:ok, response, embedded_trailers} <-
+             stream
+             |> parse_response(headers, body, trailers)
+             |> Adapter.scope_error_metadata(opts) do
         if opts[:return_headers] do
           all_trailers = Map.merge(trailers, embedded_trailers)
 
           {
             :ok,
             response,
-            %{headers: headers, trailers: all_trailers}
+            %{
+              headers: Adapter.response_headers(headers, opts[:return_headers]),
+              trailers: Adapter.response_headers(all_trailers, opts[:return_headers])
+            }
           }
         else
           {:ok, response}
@@ -697,8 +714,8 @@ if Code.ensure_loaded?(:gun) do
       end
     end
 
-    defp recv_headers(%{response_pid: response_pid}, deadline) do
-      case await(response_pid, deadline) do
+    defp recv_headers(%{response_pid: response_pid}, deadline, codec) do
+      case await(response_pid, deadline, codec) do
         {:response, headers, fin} ->
           {:ok, headers, fin}
 
@@ -714,8 +731,8 @@ if Code.ensure_loaded?(:gun) do
       end
     end
 
-    defp recv_data_or_trailers(%{response_pid: response_pid}, deadline) do
-      case await(response_pid, deadline) do
+    defp recv_data_or_trailers(%{response_pid: response_pid}, deadline, codec) do
+      case await(response_pid, deadline, codec) do
         data = {:data, _} ->
           data
 
@@ -737,10 +754,12 @@ if Code.ensure_loaded?(:gun) do
       end
     end
 
-    defp await(response_pid, deadline) do
+    defp await(response_pid, deadline, codec) do
       case GRPC.Client.Adapters.Gun.StreamResponseProcess.await(response_pid, deadline) do
         {:response, fin, status, headers} ->
-          response_headers(status, headers, fin)
+          with :ok <- GRPC.Client.HTTPStatus.check(status, headers, codec) do
+            {:response, Adapter.decode_headers(headers), fin}
+          end
 
         {:data, :fin, data} ->
           {:data_fin, data}
@@ -809,22 +828,6 @@ if Code.ensure_loaded?(:gun) do
        )}
     end
 
-    defp response_headers(status, headers, fin) do
-      with :ok <- GRPC.Client.HTTPStatus.check(status, headers) do
-        headers = GRPC.Transport.HTTP2.decode_headers(headers)
-
-        if status != 200 or GRPC.Transport.HTTP2.grpc_content_type?(headers["content-type"]) do
-          {:response, headers, fin}
-        else
-          {:error,
-           GRPC.RPCError.exception(
-             GRPC.Status.unknown(),
-             "Unexpected content-type: #{inspect(headers["content-type"])}"
-           )}
-        end
-      end
-    end
-
     def retry_fun(retries, _opts) do
       curr = @max_retries - retries + 1
 
@@ -854,7 +857,7 @@ if Code.ensure_loaded?(:gun) do
     end
 
     defp recv_body(stream, stream_payload, acc, size, frames, deadline) do
-      case recv_data_or_trailers(stream_payload, deadline) do
+      case recv_data_or_trailers(stream_payload, deadline, stream.codec) do
         {:data, data} ->
           acc = [acc, data]
           new_size = size + byte_size(data)
@@ -866,11 +869,17 @@ if Code.ensure_loaded?(:gun) do
 
         # The last frame carried END_STREAM, so there are no trailers and no grpc-status.
         {:data_fin, data} ->
-          {:ok, IO.iodata_to_binary([acc, data]), %{}}
+          acc = [acc, data]
+          new_size = size + byte_size(data)
+
+          with :ok <- check_body_prefix(stream, acc, size, new_size),
+               {:ok, _frames} <- check_single_message(stream, frames, data, new_size) do
+            {:ok, IO.iodata_to_binary(acc), %{}}
+          end
 
         {:trailers, trailers} ->
           body = IO.iodata_to_binary(acc)
-          {:ok, body, GRPC.Transport.HTTP2.decode_headers(trailers)}
+          {:ok, body, Adapter.decode_headers(trailers)}
 
         err ->
           err
@@ -982,7 +991,7 @@ if Code.ensure_loaded?(:gun) do
              deadline: deadline
            } = stream
          ) do
-      case recv_data_or_trailers(payload, deadline) do
+      case recv_data_or_trailers(payload, deadline, stream.codec) do
         {:data, data} ->
           stream
           |> Map.put(:need_more, false)
@@ -1056,7 +1065,7 @@ if Code.ensure_loaded?(:gun) do
     defp missing_status_error(<<>>) do
       GRPC.Client.Telemetry.mark_rpc_failure(:remote, nil)
 
-      GRPC.RPCError.exception(GRPC.Status.internal(), "Missing grpc-status in the response.")
+      GRPC.RPCError.exception(GRPC.Status.unknown(), "Response ended without grpc-status")
     end
 
     defp missing_status_error(_incomplete_message) do
@@ -1151,7 +1160,7 @@ if Code.ensure_loaded?(:gun) do
       with :ok <- parse_trailers(trailers, headers),
            compressor <- get_compressor(headers, accepted_compressors),
            body <- get_body(codec, body),
-           :ok <- check_has_message(body, headers, trailers),
+           :ok <- check_has_message(body),
            :ok <- GRPC.Client.MessageLimit.check_prefix(body, limit),
            {:ok, msg, remaining} <-
              GRPC.Message.from_data(%{compressor: compressor, max_message_length: limit}, body),
@@ -1162,17 +1171,9 @@ if Code.ensure_loaded?(:gun) do
     end
 
     # A call that returns one message did not, though its status is OK.
-    defp check_has_message(<<>>, headers, trailers),
-      do: {:error, no_response_error(headers, trailers)}
+    defp check_has_message(<<>>), do: GRPC.Client.UnaryBody.missing_message()
 
-    defp check_has_message(_body, _headers, _trailers), do: :ok
-
-    defp no_response_error(headers, trailers) do
-      error =
-        GRPC.RPCError.exception(GRPC.Status.unimplemented(), "Missing response message.")
-
-      %{error | headers: headers, trailers: trailers}
-    end
+    defp check_has_message(_body), do: :ok
 
     defp check_for_trailers(<<>>, _compressor), do: {:ok, %{}}
 
@@ -1186,20 +1187,19 @@ if Code.ensure_loaded?(:gun) do
           {:ok, %{}}
 
         _ ->
-          {:error,
-           GRPC.RPCError.exception(
-             GRPC.Status.unimplemented(),
-             "Received more than one message for a call that returns one."
-           )}
+          {:error, GRPC.Client.UnaryBody.error()}
       end
     end
 
     defp update_stream_with_trailers(stream, trailers, return_headers?) do
-      trailers = GRPC.Transport.HTTP2.decode_headers(trailers)
+      trailers = Adapter.decode_headers(trailers)
 
       case parse_trailers(trailers, stream.headers) do
         :ok ->
-          fin_resp = if return_headers?, do: {:trailers, trailers}
+          fin_resp =
+            if return_headers? do
+              {:trailers, Adapter.response_headers(trailers, return_headers?)}
+            end
 
           stream
           |> Map.put(:fin, true)
@@ -1209,6 +1209,7 @@ if Code.ensure_loaded?(:gun) do
           |> read_stream()
 
         error ->
+          error = Adapter.scope_error_metadata(error, stream.opts)
           {error, %{buffer: <<>>, fin: true, fin_resp: nil}}
       end
     end
@@ -1216,8 +1217,11 @@ if Code.ensure_loaded?(:gun) do
     # The error carries the response headers and the trailers it came from.
     defp parse_trailers(trailers, headers) do
       case check_trailers(trailers) do
-        :ok -> :ok
-        {:error, error} -> {:error, %{error | headers: headers, trailers: trailers}}
+        :ok ->
+          :ok
+
+        {:error, error} ->
+          {:error, error, %GRPC.Client.ErrorMetadata{headers: headers, trailers: trailers}}
       end
     end
 

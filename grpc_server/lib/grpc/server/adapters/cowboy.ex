@@ -169,6 +169,11 @@ defmodule GRPC.Server.Adapters.Cowboy do
   end
 
   defp read_stream(%{buffer: buffer} = s) do
+    with <<_flag, length::32, _::binary>> <- buffer,
+         %GRPC.RPCError{} = error <- GRPC.Server.message_too_large(length) do
+      raise error
+    end
+
     case GRPC.Message.get_message(buffer) do
       {message, rest} ->
         new_s = s |> Map.put(:buffer, rest)
@@ -246,20 +251,22 @@ defmodule GRPC.Server.Adapters.Cowboy do
   end
 
   defp build_handlers(endpoint, servers, opts) do
-    Enum.flat_map(servers, fn {_name, server_mod} = server ->
-      routes = server_mod.__meta__(:routes)
+    opts = Map.new(opts)
+
+    Enum.flat_map(servers, fn {_name, server} ->
+      routes = server.__meta__(:routes)
       Enum.map(routes, &build_route(&1, endpoint, server, opts))
     end)
   end
 
   defp build_route({:grpc, path}, endpoint, server, opts) do
-    {path, GRPC.Server.Adapters.Cowboy.Handler, {endpoint, server, path, Enum.into(opts, %{})}}
+    {path, Handler, %Handler.State{endpoint: endpoint, server: server, route: path, opts: opts}}
   end
 
   # The handler reads `:http_transcode_route` to tell this route from a plain gRPC one.
   defp build_route({:http_transcode, {_method, path, match}}, endpoint, server, opts) do
-    opts = opts |> Enum.into(%{}) |> Map.put(:http_transcode_route, true)
-    {match, GRPC.Server.Adapters.Cowboy.Handler, {endpoint, server, path, opts}}
+    opts = Map.put(opts, :http_transcode_route, true)
+    {match, Handler, %Handler.State{endpoint: endpoint, server: server, route: path, opts: opts}}
   end
 
   defp cowboy_start_args(endpoint, servers, port, opts) do
@@ -304,6 +311,8 @@ defmodule GRPC.Server.Adapters.Cowboy do
           # topped up beyond the flow requested, so a client cannot send a stream more
           # than the connection counts for it.
           stream_window_margin_size: 0,
+          # Refill near exhaustion; late stream updates can arrive after cancellation.
+          stream_window_update_threshold: 16_384,
           connection_window_margin_size: 0,
           stream_handlers: [:grpc_stream_h],
           # The default option is small

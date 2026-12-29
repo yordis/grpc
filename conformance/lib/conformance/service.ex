@@ -14,23 +14,31 @@ defmodule Conformance.Service do
     connect: true
 
   alias Connectrpc.Conformance.V1.{
+    BidiStreamRequest,
     BidiStreamResponse,
+    ClientStreamRequest,
     ClientStreamResponse,
     ConformancePayload,
+    IdempotentUnaryRequest,
     IdempotentUnaryResponse,
+    ServerStreamRequest,
     ServerStreamResponse,
+    UnaryRequest,
     UnaryResponse
   }
 
+  alias Conformance.Message
   alias Conformance.RequestInfo
 
   # Unary
 
   def unary(req, stream) do
+    req = Message.cast(req, UnaryRequest)
     %UnaryResponse{payload: do_unary(req, stream)}
   end
 
   def idempotent_unary(req, stream) do
+    req = Message.cast(req, IdempotentUnaryRequest)
     %IdempotentUnaryResponse{payload: do_unary(req, stream)}
   end
 
@@ -43,6 +51,7 @@ defmodule Conformance.Service do
   def client_stream(req_enum, stream) do
     {definition, reqs} =
       Enum.reduce(req_enum, {nil, []}, fn req, {definition, reqs} ->
+        req = Message.cast(req, ClientStreamRequest)
         definition = if reqs == [], do: req.response_definition, else: definition
         {definition, [RequestInfo.to_any(req) | reqs]}
       end)
@@ -81,6 +90,7 @@ defmodule Conformance.Service do
   # Server streaming
 
   def server_stream(req, stream) do
+    req = Message.cast(req, ServerStreamRequest)
     definition = req.response_definition
     any = RequestInfo.to_any(req)
 
@@ -122,6 +132,7 @@ defmodule Conformance.Service do
 
     state =
       Enum.reduce_while(req_enum, state, fn req, state ->
+        req = Message.cast(req, BidiStreamRequest)
         state = %{state | reqs: state.reqs ++ [RequestInfo.to_any(req)]}
         state = if state.first, do: init_bidi(state, req, stream), else: state
         data = (state.definition && state.definition.response_data) || []
